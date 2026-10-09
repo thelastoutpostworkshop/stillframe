@@ -6,8 +6,8 @@ A Windows Electron app for arranging images and playing them fullscreen.
 
 The Windows x64 build produces two files in `dist/`:
 
-- `Stillframe-1.1.0-x64-setup.exe`: installs the app and creates Start menu and desktop shortcuts.
-- `Stillframe-1.1.0-x64-portable.exe`: runs without installation.
+- `Stillframe-1.1.1-x64-setup.exe`: installs the app and creates Start menu and desktop shortcuts.
+- `Stillframe-1.1.1-x64-portable.exe`: runs without installation.
 
 The builds are unsigned.
 
@@ -19,7 +19,7 @@ The builds are unsigned.
 4. Choose whether to **Repeat slideshow**.
 5. Click **Launch slideshow**.
 
-During playback, **Space** pauses/resumes, **Left/Right** changes images, and **Escape** returns to the organizer. Controls appear when you move the mouse. With repeat off, the slideshow holds the last image when finished; Space replays it from the beginning.
+During playback, **Space** pauses/resumes, **Left/Right** changes images, and **Escape** returns to the organizer. The controls are hidden initially. Move the mouse near the top edge to show the bar at the top; it stays visible while you use it and hides again when the pointer moves away. With repeat off, the slideshow holds the last image when finished; Space replays it from the beginning.
 
 The app displays images in their original proportions against a black background. Playback opens on the display containing the organizer and keeps that display awake until you exit.
 

@@ -8,12 +8,12 @@
   <link rel="stylesheet" href="player.css">
   <script src="player.js" defer></script>
 </head>
-<body data-playback-state="loading" data-slide-index="0">
+<body class="controls-hidden" data-playback-state="loading" data-slide-index="0">
   <main id="stage" aria-label="Fullscreen slideshow">
     <img id="slide-image" alt="" draggable="false">
     <div id="slide-message" role="status" aria-live="polite">Preparing your slideshow…</div>
   </main>
-  <div id="controls" class="controls">
+  <div id="controls" class="controls hidden" inert>
     <div class="slide-details">
       <span id="slide-counter">—</span>
       <span id="slide-name"></span>

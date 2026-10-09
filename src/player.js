@@ -18,7 +18,6 @@
   let ended = false;
   let loading = true;
   let timer;
-  let hideTimer;
   let deadline = 0;
   let remaining = duration;
   let generation = 0;
@@ -30,16 +29,18 @@
     timer = undefined;
   }
 
-  function revealControls() {
-    clearTimeout(hideTimer);
-    controls.classList.remove('hidden');
-    document.body.classList.remove('controls-hidden');
-    if (playing && !ended && !controls.contains(document.activeElement)) {
-      hideTimer = setTimeout(() => {
-        controls.classList.add('hidden');
-        document.body.classList.add('controls-hidden');
-      }, 2800);
-    }
+  function setControlsVisible(visible) {
+    controls.classList.toggle('hidden', !visible);
+    controls.inert = !visible;
+    document.body.classList.toggle('controls-hidden', !visible);
+  }
+
+  function handleMouseMove(event) {
+    const bounds = controls.getBoundingClientRect();
+    const hoveringControls = !controls.classList.contains('hidden')
+      && event.clientX >= bounds.left && event.clientX <= bounds.right
+      && event.clientY >= bounds.top && event.clientY <= bounds.bottom;
+    setControlsVisible(event.clientY <= 64 || hoveringControls);
   }
 
   function updateControls() {
@@ -52,7 +53,6 @@
     toggle.title = ended ? 'Restart slideshow (Space)' : playing ? 'Pause (Space)' : 'Resume (Space)';
     previous.disabled = !images.length || (!loop && index === 0);
     next.disabled = !images.length || (!loop && index === images.length - 1);
-    revealControls();
   }
 
   function schedule() {
@@ -160,12 +160,10 @@
     else if (event.code === 'Space') { event.preventDefault(); togglePlayback(); }
     else if (event.key === 'ArrowRight') { event.preventDefault(); advance(1); }
     else if (event.key === 'ArrowLeft') { event.preventDefault(); advance(-1); }
-    revealControls();
   });
-  document.addEventListener('mousemove', revealControls);
-  document.addEventListener('pointerdown', revealControls);
-  document.addEventListener('focusin', revealControls);
-  document.addEventListener('focusout', revealControls);
+  document.addEventListener('mousemove', handleMouseMove);
+  document.addEventListener('mouseleave', () => setControlsVisible(false));
+  window.addEventListener('blur', () => setControlsVisible(false));
 
   (async () => {
     try {

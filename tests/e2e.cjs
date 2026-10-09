@@ -181,6 +181,53 @@ async function waitForIndex(player, index) {
   await eventually(() => playerState(player), (state) => state.index === index && !state.loading, `Expected loaded slide index ${index}`);
 }
 
+async function assertControlsHidden(player, description) {
+  await eventually(
+    () => player.locator('#controls').evaluate((bar) => {
+      const style = getComputedStyle(bar);
+      return bar.classList.contains('hidden') && Number(style.opacity) <= 0.01
+        && style.visibility === 'hidden' && style.pointerEvents === 'none';
+    }),
+    Boolean,
+    description,
+  );
+}
+
+async function assertControlsVisible(player, description) {
+  await eventually(
+    () => player.locator('#controls').evaluate((bar) => {
+      const style = getComputedStyle(bar);
+      return !bar.classList.contains('hidden') && Number(style.opacity) >= 0.99
+        && style.visibility === 'visible' && style.pointerEvents !== 'none';
+    }),
+    Boolean,
+    description,
+  );
+}
+
+async function revealAndExerciseTopBar(player) {
+  const viewport = await player.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  await player.mouse.move(viewport.width / 2, 12);
+  await assertControlsVisible(player, 'Moving near the top must reveal the slideshow bar');
+  const bounds = await player.locator('#controls').boundingBox();
+  assert.ok(bounds && bounds.y >= 0 && bounds.y <= 64 && bounds.y + bounds.height < viewport.height / 2,
+    'The revealed slideshow bar must sit at the top of the viewport');
+  await player.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height - 8);
+  await assertControlsVisible(player, 'Hovering inside the bar must keep it visible');
+  await player.locator('#toggle-play').click();
+  await eventually(() => playerState(player), (state) => !state.paused, 'The revealed Resume button must work');
+  await assertControlsVisible(player, 'Clicking a bar control must keep the bar visible');
+  await player.locator('#toggle-play').click();
+  await eventually(() => playerState(player), (state) => state.paused, 'The revealed Pause button must work');
+  await player.locator('#next').click();
+  await waitForIndex(player, 1);
+  await assertControlsVisible(player, 'The bar must stay visible while clicking Next');
+  await player.locator('#previous').click();
+  await waitForIndex(player, 0);
+  await assertControlsVisible(player, 'The bar must stay visible while clicking Previous');
+  return viewport;
+}
+
 async function assertPlayerFitsViewport(player) {
   const layout = await player.evaluate(() => {
     const stage = document.getElementById('stage').getBoundingClientRect();
@@ -299,8 +346,20 @@ async function main() {
     await organizer.screenshot({ path: path.join(artifactDirectory, 'organizer-smoke.png') });
 
     const player = await openPlayer(application, organizer);
+    await assertControlsHidden(player, 'Slideshow controls must start hidden');
+    const initialViewport = await player.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+    await player.mouse.move(initialViewport.width / 2, initialViewport.height / 2);
+    await assertControlsHidden(player, 'Moving through the center must not reveal the slideshow bar');
+    await player.mouse.move(initialViewport.width / 2, initialViewport.height - 10);
+    await assertControlsHidden(player, 'Moving near the bottom must not reveal the slideshow bar');
+    await waitForIndex(player, 1);
+    await assertControlsHidden(player, 'Automatic slide changes must not reveal the slideshow bar');
     await player.keyboard.press('Space');
     await eventually(() => playerState(player), (state) => state.paused, 'Space must pause playback');
+    await assertControlsHidden(player, 'Keyboard pause must not reveal the slideshow bar');
+    await player.keyboard.press('ArrowLeft');
+    await waitForIndex(player, 0);
+    await assertControlsHidden(player, 'Keyboard navigation must not reveal the slideshow bar');
     const playback = await player.evaluate(() => window.slideshow.getPlayback());
     assert.deepEqual(playback.images.map((image) => image.id), chosenIds);
     assert.equal(playback.durationSeconds, 1.25);
@@ -313,14 +372,20 @@ async function main() {
     assert.equal(await player.locator('#slide-image').getAttribute('src'), playback.images[0].src);
     const playerLayout = await assertPlayerFitsViewport(player);
     await fs.writeFile(path.join(artifactDirectory, 'player-smoke-layout.json'), JSON.stringify(playerLayout, null, 2));
+    const playerViewport = await revealAndExerciseTopBar(player);
     await player.screenshot({ path: path.join(artifactDirectory, 'player-smoke.png') });
+    await player.mouse.move(playerViewport.width / 2, playerViewport.height / 2);
+    await assertControlsHidden(player, 'Moving away from the top and bar must hide controls again');
+    await player.screenshot({ path: path.join(artifactDirectory, 'player-hidden-smoke.png') });
     await player.waitForTimeout(1450);
     await waitForIndex(player, 0);
     await player.keyboard.press('ArrowRight');
     await waitForIndex(player, 1);
+    await assertControlsHidden(player, 'Keyboard Next must leave controls hidden');
     assert.equal(await player.locator('#slide-image').getAttribute('src'), playback.images[1].src);
     await player.keyboard.press('ArrowLeft');
     await waitForIndex(player, 0);
+    await assertControlsHidden(player, 'Keyboard Previous must leave controls hidden');
     const resumedAt = Date.now();
     await player.keyboard.press('Space');
     await eventually(() => playerState(player), (state) => !state.paused, 'Space must resume playback');
@@ -330,10 +395,12 @@ async function main() {
     await waitForIndex(player, 2);
     await waitForIndex(player, 3);
     await eventually(() => playerState(player), (state) => state.ended && state.paused && state.index === 3, 'Non-looping playback must stop on its final image');
+    await assertControlsHidden(player, 'Completing playback must not reveal the slideshow bar');
     await escapePlayer(player, application);
 
     await organizer.locator('#loop').check();
     const loopingPlayer = await openPlayer(application, organizer);
+    await assertControlsHidden(loopingPlayer, 'A fresh looping slideshow must also start with hidden controls');
     await loopingPlayer.keyboard.press('Space');
     await eventually(() => playerState(loopingPlayer), (state) => state.paused, 'Loop test must pause first');
     for (let index = 0; index < 3; index++) await loopingPlayer.keyboard.press('ArrowRight');
@@ -341,6 +408,7 @@ async function main() {
     await loopingPlayer.keyboard.press('Space');
     await waitForIndex(loopingPlayer, 0);
     assert.equal((await playerState(loopingPlayer)).ended, false);
+    await assertControlsHidden(loopingPlayer, 'Looping and keyboard navigation must not reveal the slideshow bar');
     await escapePlayer(loopingPlayer, application);
 
     await application.close();
@@ -419,7 +487,7 @@ async function main() {
     await assertNoThumbnails(legacyUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: native file input/external drops, multi-folder originals, dedup/skips, drag/buttons/reset, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop/immediate-close persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: native file input/external drops, multi-folder originals, dedup/skips, drag/buttons/reset, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop/immediate-close persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {
