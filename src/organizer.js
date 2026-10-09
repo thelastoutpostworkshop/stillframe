@@ -6,6 +6,7 @@
     addImages: $("add-images"), imageFiles: $("image-files"), browseImages: $("browse-images"),
     dropZone: $("drop-zone"), dropTitle: $("drop-title"), dropHint: $("drop-hint"), feedback: $("import-feedback"),
     duration: $("duration"), durationField: $("duration-field"), durationError: $("duration-error"), loop: $("loop"),
+    thumbnailSize: $("thumbnail-size"), thumbnailSizeValue: $("thumbnail-size-value"),
     loading: $("loading-state"), lineup: $("lineup"),
     hint: $("collection-hint"), count: $("image-count"), reset: $("reset-order"), launch: $("launch"),
     runtime: $("runtime-summary"), alert: $("alert"), alertMessage: $("alert-message"), dismiss: $("dismiss-alert"),
@@ -64,6 +65,20 @@
     if (!raw) return null;
     const value = Number(raw);
     return Number.isFinite(value) && value >= 1 && value <= 3600 ? value : null;
+  }
+
+  function thumbnailSizeValue() {
+    const size = Number(controls.thumbnailSize.value);
+    return Number.isInteger(size) && size >= 160 && size <= 360 ? size : 220;
+  }
+
+  function updateThumbnailSize(value = controls.thumbnailSize.value) {
+    const size = Number(value);
+    const validSize = Number.isInteger(size) && size >= 160 && size <= 360 ? size : 220;
+    controls.thumbnailSize.value = String(validSize);
+    controls.thumbnailSizeValue.value = `${validSize} px`;
+    controls.thumbnailSize.setAttribute("aria-valuetext", `${validSize} pixels`);
+    document.documentElement.style.setProperty("--thumbnail-size", `${validSize}px`);
   }
 
   function validateDuration(showValidation = false) {
@@ -136,6 +151,7 @@
       const duration = Number(library.durationSeconds);
       controls.duration.value = Number.isFinite(duration) && duration >= 1 && duration <= 3600 ? String(duration) : "5";
       controls.loop.checked = library.loop !== false;
+      updateThumbnailSize(library.thumbnailSize);
     }
     validateDuration();
     renderCards();
@@ -155,7 +171,7 @@
     const version = ++savedVersion;
     setStatus("Saving changes…");
     const enqueue = () => {
-      const snapshot = { orderedIds: [...orderedIds], durationSeconds: durationValue() ?? lastValidDurationSeconds, loop: controls.loop.checked };
+      const snapshot = { orderedIds: [...orderedIds], durationSeconds: durationValue() ?? lastValidDurationSeconds, loop: controls.loop.checked, thumbnailSize: thumbnailSizeValue() };
       pendingSaves += 1;
       saveQueue = saveQueue.catch(() => {}).then(async () => {
         try {
@@ -366,7 +382,7 @@
     refreshSummary();
     try {
       await saveSession(true);
-      await api.launch({ orderedIds: [...orderedIds], durationSeconds: durationValue(), loop: controls.loop.checked });
+      await api.launch({ orderedIds: [...orderedIds], durationSeconds: durationValue(), loop: controls.loop.checked, thumbnailSize: thumbnailSizeValue() });
     } catch (error) { showError(error, "The slideshow could not be launched. Please try again."); }
     finally { isLaunching = false; refreshSummary(); }
   }
@@ -420,6 +436,16 @@
   controls.duration.addEventListener("input", () => { validateDuration(true); refreshSummary(); saveSession(); });
   controls.duration.addEventListener("blur", () => { validateDuration(true); saveSession(true); });
   controls.loop.addEventListener("change", () => { refreshSummary(); saveSession(); });
+  controls.thumbnailSize.addEventListener("input", () => {
+    if (controls.thumbnailSize.disabled) return;
+    updateThumbnailSize();
+    saveSession();
+  });
+  controls.thumbnailSize.addEventListener("change", () => {
+    if (controls.thumbnailSize.disabled) return;
+    updateThumbnailSize();
+    saveSession(true);
+  });
   document.querySelector(".brand").addEventListener("click", (event) => { event.preventDefault(); window.scrollTo({ top: 0, behavior: "smooth" }); });
   window.addEventListener("beforeunload", (event) => {
     if (closingAllowed || (!sessionDirty && !saveTimer && pendingSaves === 0 && pendingImports === 0)) return;
@@ -443,6 +469,7 @@
   });
 
   async function initialize() {
+    updateThumbnailSize();
     refreshSummary();
     if (!api) {
       showError(null, "Open Stillframe through the desktop app to add images.");
@@ -453,7 +480,10 @@
       const restored = await api.restoreSession();
       if (restored) applyLibrary(restored);
     } catch (error) { showError(error, "Your previous collection could not be restored. Add your images to start again."); }
-    finally { setLoading(pendingImports > 0); }
+    finally {
+      controls.thumbnailSize.disabled = false;
+      setLoading(pendingImports > 0);
+    }
   }
 
   initializationPromise = initialize();

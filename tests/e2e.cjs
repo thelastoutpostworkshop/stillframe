@@ -47,6 +47,7 @@ function makeFixturePng(width, height) {
 }
 const fixtureSize = { width: 320, height: 240 };
 const png = makeFixturePng(fixtureSize.width, fixtureSize.height);
+const portraitSize = { width: 180, height: 270 };
 
 async function eventually(read, predicate, description, timeout = 10000) {
   const deadline = Date.now() + timeout;
@@ -144,6 +145,90 @@ async function waitForIds(organizer, expected, description) {
   await eventually(() => cardIds(organizer), (ids) => JSON.stringify(ids) === JSON.stringify(expected), description);
 }
 
+async function setThumbnailSize(organizer, size) {
+  const slider = organizer.locator('#thumbnail-size');
+  await eventually(() => slider.isEnabled(), Boolean, 'Thumbnail sizing must be enabled after restoration');
+  if (size === 160 || size === 360) {
+    // Exercise the native range input with its keyboard endpoints.
+    await slider.focus();
+    await slider.press(size === 160 ? 'Home' : 'End');
+  } else {
+    await slider.evaluate((input, value) => {
+      input.value = String(value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }, size);
+  }
+  await eventually(() => slider.inputValue(), (value) => Number(value) === size, 'The slider must retain its chosen integer size');
+  assert.equal((await organizer.locator('#thumbnail-size-value').textContent()).trim(), `${size} px`);
+}
+
+async function assertThumbnailSize(organizer, size, previousDimensions) {
+  assert.equal(await organizer.locator('#thumbnail-size').inputValue(), String(size));
+  const geometry = await organizer.locator('.image-card').evaluateAll((cards) => cards.map((card) => {
+    const preview = card.querySelector('.image-card-preview');
+    const image = card.querySelector('img');
+    const box = preview.getBoundingClientRect();
+    return { cardWidth: card.getBoundingClientRect().width, width: box.width, height: box.height, fit: getComputedStyle(image).objectFit };
+  }));
+  assert.ok(geometry.length > 0, 'Thumbnail sizing needs a displayed original');
+  const first = geometry[0];
+  for (const item of geometry) {
+    assert.ok(Math.abs(item.cardWidth - size) < 1, 'The live slider must set each card to the chosen CSS width');
+    assert.ok(Math.abs(item.width - first.width) < 1 && Math.abs(item.height - first.height) < 1,
+      'All previews must have the same dimensions regardless of original image aspect ratio');
+    assert.equal(item.fit, 'contain', 'Each thumbnail must preserve the complete original image');
+  }
+  if (previousDimensions) {
+    assert.ok(Math.abs(first.width - previousDimensions.width) < 1 && Math.abs(first.height - previousDimensions.height) < 1,
+      'Changing the image count or window size must not stretch the chosen thumbnails');
+  }
+  return { width: first.width, height: first.height };
+}
+
+async function resizeOrganizer(application, organizer, width, height) {
+  await application.evaluate(({ BrowserWindow }, size) => {
+    const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/index.html'));
+    window.setBounds({ ...window.getBounds(), width: size.width, height: size.height });
+  }, { width, height });
+  await organizer.waitForTimeout(150);
+}
+
+async function assertRestoreDisablesSize(application, organizer, savedSize) {
+  // Delay only the isolated test app's restore reply so this cannot depend on disk speed.
+  await application.evaluate(({ ipcMain }) => {
+    const channel = 'slideshow:restore-session';
+    const handler = ipcMain._invokeHandlers.get(channel);
+    if (typeof handler !== 'function') throw new Error('Could not instrument the existing restore handler');
+    const hook = { handler, started: false, release: null };
+    globalThis.__stillframeSmokeRestore = hook;
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, async (...args) => {
+      const restored = await handler(...args);
+      hook.started = true;
+      await new Promise((resolve) => { hook.release = resolve; });
+      return restored;
+    });
+  });
+  try {
+    await organizer.reload({ waitUntil: 'domcontentloaded' });
+    await eventually(() => application.evaluate(() => globalThis.__stillframeSmokeRestore.started), Boolean,
+      'The reload must reach the delayed restore response');
+    assert.equal(await organizer.locator('#thumbnail-size').isDisabled(), true,
+      'Thumbnail edits must be disabled until startup restoration completes');
+    await application.evaluate(() => globalThis.__stillframeSmokeRestore.release());
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'Restoration must re-enable the size slider');
+    assert.equal(await organizer.locator('#thumbnail-size').inputValue(), String(savedSize), 'Delayed restoration must retain the saved size');
+  } finally {
+    await application.evaluate(({ ipcMain }) => {
+      const hook = globalThis.__stillframeSmokeRestore;
+      hook.release?.();
+      ipcMain.removeHandler('slideshow:restore-session');
+      ipcMain.handle('slideshow:restore-session', hook.handler);
+      delete globalThis.__stillframeSmokeRestore;
+    });
+  }
+}
+
 async function snapshotDirectory(directory) {
   const entries = [];
   async function visit(current) {
@@ -205,7 +290,12 @@ async function assertControlsVisible(player, description) {
   );
 }
 
-async function revealAndExerciseTopBar(player) {
+async function revealAndExerciseTopBar(player, application) {
+  await application.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/player.html'));
+    window.focus();
+  });
+  await eventually(() => player.evaluate(() => document.hasFocus()), Boolean, 'The test player must have native focus for pointer controls');
   const viewport = await player.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   await player.mouse.move(viewport.width / 2, 12);
   await assertControlsVisible(player, 'Moving near the top must reveal the slideshow bar');
@@ -269,6 +359,7 @@ async function main() {
   const legacyDirectory = path.join(sourceDirectory, 'Legacy folder');
   const userDataDirectory = path.join(temporaryDirectory, 'user-data');
   const legacyUserDataDirectory = path.join(temporaryDirectory, 'legacy-user-data');
+  const unavailableUserDataDirectory = path.join(temporaryDirectory, 'unavailable-user-data');
   let application;
   let organizer;
   try {
@@ -280,7 +371,7 @@ async function main() {
       await fs.writeFile(path.join(primaryDirectory, name), png);
       await fs.writeFile(path.join(legacyDirectory, name), png);
     }
-    await fs.writeFile(path.join(secondaryDirectory, expectedNames[0]), png);
+    await fs.writeFile(path.join(secondaryDirectory, expectedNames[0]), makeFixturePng(portraitSize.width, portraitSize.height));
     const unsupportedPath = path.join(primaryDirectory, 'not-an-image.txt');
     await fs.writeFile(unsupportedPath, 'This must be skipped without changing the source.');
     await fs.mkdir(path.join(primaryDirectory, 'subfolder'));
@@ -295,10 +386,30 @@ async function main() {
     ({ application, organizer } = await launchApplication(userDataDirectory));
     assert.match(await organizer.title(), /Stillframe/);
     assert.equal(await organizer.locator('#launch').isDisabled(), true);
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'Fresh preferences must finish restoring');
+    assert.equal(await organizer.locator('#thumbnail-size').inputValue(), '220');
+    // Preferences must save before the first import, including non-round integer sizes.
+    await setThumbnailSize(organizer, 225);
+    await organizer.locator('#duration').fill('7.5');
+    await organizer.locator('#loop').uncheck();
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'Empty collection preferences must restore');
+    assert.deepEqual(await cardIds(organizer), []);
+    assert.equal(await organizer.locator('#thumbnail-size').inputValue(), '225');
+    assert.equal(await organizer.locator('#duration').inputValue(), '7.5');
+    assert.equal(await organizer.locator('#loop').isChecked(), false);
+    const emptySession = JSON.parse(await fs.readFile(path.join(userDataDirectory, 'slideshow-session.json'), 'utf8'));
+    assert.deepEqual(emptySession.filePaths, []);
+    assert.deepEqual(emptySession.orderedIds, []);
+    assert.equal(emptySession.thumbnailSize, 225);
+    await assertRestoreDisablesSize(application, organizer, 225);
     // setInputFiles uses DOM.setFileInputFiles: these Files retain their real paths.
     await organizer.locator('#image-files').setInputFiles([primaryPaths[1], primaryPaths[0]]);
     await waitForIds(organizer, [primaryIds[1], primaryIds[0]], 'The native file input must import individual originals in selected order');
     assert.deepEqual(await filenames(organizer), [expectedNames[1], expectedNames[0]]);
+    const selectedDimensions = await assertThumbnailSize(organizer, 225);
 
     // A separate native-backed input feeds external DragEvents through DataTransfer.
     // The same filename in another directory must remain a distinct image.
@@ -311,15 +422,32 @@ async function main() {
     assert.equal(new Set(await cardIds(organizer)).size, 4);
     assert.equal((await filenames(organizer)).filter((name) => name === expectedNames[0]).length, 2);
     await eventually(
-      () => organizer.locator('.image-card img').evaluateAll((images) => images.length === 4 && images.every((image) => image.complete && image.naturalWidth === 320 && image.naturalHeight === 240)),
+      () => organizer.locator('.image-card img').evaluateAll((images) => images.length === 4 && images.every((image) => image.complete && image.naturalWidth > 0)),
       Boolean,
       'All previews must load directly from the original images',
     );
+    const previewOriginalSizes = await organizer.locator('.image-card img').evaluateAll((images) => images.map((image) => [image.naturalWidth, image.naturalHeight]));
+    assert.deepEqual(previewOriginalSizes, [[320, 240], [320, 240], [320, 240], [portraitSize.width, portraitSize.height]],
+      'Thumbnail sizing must be exercised with originals of different aspect ratios');
+    await assertThumbnailSize(organizer, 225, selectedDimensions);
+    await setThumbnailSize(organizer, 160);
+    await assertThumbnailSize(organizer, 160);
+    await setThumbnailSize(organizer, 360);
+    await assertThumbnailSize(organizer, 360);
+    await setThumbnailSize(organizer, 225);
+    await resizeOrganizer(application, organizer, 900, 640);
+    await assertThumbnailSize(organizer, 225, selectedDimensions);
+    await resizeOrganizer(application, organizer, 1280, 860);
+    await assertThumbnailSize(organizer, 225, selectedDimensions);
+    // This direct bridge probe bypasses the UI's pre-import save flush.
+    await eventually(() => organizer.locator('#save-status').textContent(), (status) => /saved/i.test(status),
+      'The chosen size must finish saving before the direct duplicate-import probe');
     const duplicateResult = await organizer.evaluate(() => window.slideshow.addFiles(Array.from(document.getElementById('smoke-native-files').files)));
     assert.equal(duplicateResult.addedCount, 0);
     assert.equal(duplicateResult.skippedCount, mixedDrop.length);
     assert.equal(duplicateResult.images.length, 4);
     assert.deepEqual(duplicateResult.orderedIds, importedIds);
+    assert.equal(duplicateResult.thumbnailSize, 225, 'Duplicate imports must preserve the selected thumbnail size');
     assert.equal(duplicateResult.images.every((image) => image.src.startsWith('slideshow-media://image/')), true);
     await assert.rejects(
       organizer.evaluate(() => window.slideshow.launch({ orderedIds: [], durationSeconds: 1, loop: false })),
@@ -337,6 +465,7 @@ async function main() {
     }
     const chosenIds = [primaryIds[2], ...naturalIds.slice(0, 3)];
     assert.deepEqual(await cardIds(organizer), chosenIds, 'Move buttons must change actual playback order');
+    await assertThumbnailSize(organizer, 225, selectedDimensions);
     await organizer.locator('#duration').fill('0');
     assert.equal(await organizer.locator('#launch').isDisabled(), true, 'Invalid duration must prevent launch');
     await organizer.locator('#duration').fill('1.25');
@@ -372,7 +501,7 @@ async function main() {
     assert.equal(await player.locator('#slide-image').getAttribute('src'), playback.images[0].src);
     const playerLayout = await assertPlayerFitsViewport(player);
     await fs.writeFile(path.join(artifactDirectory, 'player-smoke-layout.json'), JSON.stringify(playerLayout, null, 2));
-    const playerViewport = await revealAndExerciseTopBar(player);
+    const playerViewport = await revealAndExerciseTopBar(player, application);
     await player.screenshot({ path: path.join(artifactDirectory, 'player-smoke.png') });
     await player.mouse.move(playerViewport.width / 2, playerViewport.height / 2);
     await assertControlsHidden(player, 'Moving away from the top and bar must hide controls again');
@@ -410,6 +539,7 @@ async function main() {
     assert.equal((await playerState(loopingPlayer)).ended, false);
     await assertControlsHidden(loopingPlayer, 'Looping and keyboard navigation must not reveal the slideshow bar');
     await escapePlayer(loopingPlayer, application);
+    await assertThumbnailSize(organizer, 225, selectedDimensions);
 
     await application.close();
     application = undefined;
@@ -417,6 +547,7 @@ async function main() {
     await waitForIds(organizer, chosenIds, 'Imported originals and saved order must survive restart');
     assert.equal(await organizer.locator('#duration').inputValue(), '1.25');
     assert.equal(await organizer.locator('#loop').isChecked(), true);
+    await assertThumbnailSize(organizer, 225, selectedDimensions);
 
     // Close before the debounced save runs; removals, moves, and duration must flush.
     const excludedId = chosenIds[1];
@@ -425,16 +556,19 @@ async function main() {
     const survivingIds = [chosenIds[0], chosenIds[3], chosenIds[2]];
     assert.deepEqual(await cardIds(organizer), survivingIds);
     await organizer.locator('#duration').fill('2.5');
+    await setThumbnailSize(organizer, 287);
     await closeOrganizerNormally(application, organizer);
     application = undefined;
     ({ application, organizer } = await launchApplication(userDataDirectory));
     await waitForIds(organizer, survivingIds, 'Excluded images must stay excluded and immediate-close order must persist');
     assert.equal(await organizer.locator('#duration').inputValue(), '2.5');
+    const resizedDimensions = await assertThumbnailSize(organizer, 287);
     await fs.access(primaryPaths[0]);
     await dropFiles(organizer, [primaryPaths[0]]);
     await waitForIds(organizer, [...survivingIds, excludedId], 'Re-dropping an excluded original must append it to the selection');
     assert.equal(await organizer.locator('#import-feedback').getAttribute('data-added-count'), '1');
     assert.equal(await organizer.locator('#import-feedback').getAttribute('data-skipped-count'), '0');
+    await assertThumbnailSize(organizer, 287, resizedDimensions);
 
     for (let count = 0; count < 4; count++) {
       await organizer.locator('.image-card').first().getByRole('button', { name: /^Remove / }).click();
@@ -442,8 +576,10 @@ async function main() {
     assert.deepEqual(await cardIds(organizer), []);
     assert.equal(await organizer.locator('#launch').isDisabled(), true);
     assert.equal(await organizer.locator('#drop-zone').evaluate((zone) => zone.classList.contains('is-empty')), true);
+    assert.equal(await organizer.locator('#thumbnail-size').inputValue(), '287', 'Excluding every image must retain the chosen size');
     await organizer.locator('#reset-order').click();
     assert.deepEqual(await cardIds(organizer), naturalIds, 'Reset must restore the full imported collection after all images are excluded');
+    await assertThumbnailSize(organizer, 287, resizedDimensions);
 
     // Moved originals must report a readable error and permit navigating onwards.
     const temporarilyMissing = primaryPaths[0];
@@ -458,7 +594,7 @@ async function main() {
     );
     await missingPlayer.keyboard.press('ArrowRight');
     await waitForIndex(missingPlayer, 1);
-    assert.equal(await missingPlayer.locator('#slide-image').evaluate((image) => !image.hidden && image.complete && image.naturalWidth === 320), true);
+    assert.equal(await missingPlayer.locator('#slide-image').evaluate((image) => !image.hidden && image.complete && image.naturalWidth === 180 && image.naturalHeight === 270), true);
     await escapePlayer(missingPlayer, application);
     await fs.rename(temporarilyMissing + '.moved', temporarilyMissing);
     await closeOrganizerNormally(application, organizer);
@@ -474,20 +610,70 @@ async function main() {
       version: 1, folderPath: legacyCanonical, imageIds: legacyIds,
       orderedIds: [legacyIds[2], legacyIds[1]], durationSeconds: 3.5, loop: false,
     }));
+    // Saving a size while a legacy source is unavailable must not discard its inventory.
+    await fs.rename(legacyDirectory, legacyDirectory + '.temporarily-unavailable');
+    ({ application, organizer } = await launchApplication(legacyUserDataDirectory));
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'Unavailable legacy preferences must finish restoring');
+    assert.deepEqual(await cardIds(organizer), []);
+    assert.equal(await organizer.locator('#thumbnail-size').inputValue(), '220', 'Old sessions must receive the default thumbnail size');
+    assert.equal(await organizer.locator('#duration').inputValue(), '3.5');
+    assert.equal(await organizer.locator('#loop').isChecked(), false);
+    await setThumbnailSize(organizer, 251);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    const unavailableLegacy = JSON.parse(await fs.readFile(path.join(legacyUserDataDirectory, 'slideshow-session.json'), 'utf8'));
+    assert.equal(unavailableLegacy.version, 1);
+    assert.equal(unavailableLegacy.folderPath, legacyCanonical);
+    assert.deepEqual(unavailableLegacy.imageIds, legacyIds);
+    assert.deepEqual(unavailableLegacy.orderedIds, [legacyIds[2], legacyIds[1]]);
+    assert.equal(unavailableLegacy.thumbnailSize, 251);
+    await fs.rename(legacyDirectory + '.temporarily-unavailable', legacyDirectory);
     ({ application, organizer } = await launchApplication(legacyUserDataDirectory));
     await waitForIds(organizer, [legacyIds[2], legacyIds[1]], 'Version 1 folder session migration must preserve order and exclusions');
     assert.equal(await organizer.locator('#duration').inputValue(), '3.5');
     assert.equal(await organizer.locator('#loop').isChecked(), false);
+    await assertThumbnailSize(organizer, 251);
     const migrated = JSON.parse(await fs.readFile(path.join(legacyUserDataDirectory, 'slideshow-session.json'), 'utf8'));
     assert.equal(migrated.version, 2);
     assert.deepEqual(migrated.filePaths, legacyPaths);
     assert.deepEqual(migrated.orderedIds, [legacyIds[2], legacyIds[1]]);
+    assert.equal(migrated.thumbnailSize, 251, 'Legacy migration must preserve preferences saved while its source was unavailable');
     await closeOrganizerNormally(application, organizer);
     application = undefined;
     await assertNoThumbnails(legacyUserDataDirectory);
+
+    // A disconnected collection must retain all original references and exclusions.
+    await fs.mkdir(unavailableUserDataDirectory);
+    const unavailableOrder = [primaryIds[2], primaryIds[0]];
+    await fs.writeFile(path.join(unavailableUserDataDirectory, 'slideshow-session.json'), JSON.stringify({
+      version: 2, filePaths: primaryPaths, orderedIds: unavailableOrder,
+      durationSeconds: 4, loop: false, thumbnailSize: 225,
+    }));
+    await fs.rename(primaryDirectory, primaryDirectory + '.temporarily-unavailable');
+    ({ application, organizer } = await launchApplication(unavailableUserDataDirectory));
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'Disconnected collection preferences must restore');
+    assert.deepEqual(await cardIds(organizer), []);
+    assert.equal(await organizer.locator('#thumbnail-size').inputValue(), '225');
+    await setThumbnailSize(organizer, 265);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    const unavailableSession = JSON.parse(await fs.readFile(path.join(unavailableUserDataDirectory, 'slideshow-session.json'), 'utf8'));
+    assert.equal(unavailableSession.version, 2);
+    assert.deepEqual(unavailableSession.filePaths, primaryPaths);
+    assert.deepEqual(unavailableSession.orderedIds, unavailableOrder);
+    assert.equal(unavailableSession.thumbnailSize, 265);
+    await fs.rename(primaryDirectory + '.temporarily-unavailable', primaryDirectory);
+    ({ application, organizer } = await launchApplication(unavailableUserDataDirectory));
+    await waitForIds(organizer, unavailableOrder, 'Reconnected originals must restore their saved order and exclusions');
+    await assertThumbnailSize(organizer, 265);
+    assert.equal(await organizer.locator('#duration').inputValue(), '4');
+    assert.equal(await organizer.locator('#loop').isChecked(), false);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: native file input/external drops, multi-folder originals, dedup/skips, drag/buttons/reset, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop/immediate-close persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: native file input/external drops, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/window resize/empty-profile and immediate-close persistence/startup restore guard, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

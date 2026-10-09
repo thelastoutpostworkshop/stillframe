@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { addImageFiles, createSession, emptyLibrary, restoreImageFiles, scanImageFolder, validatePlaybackOptions } = require('./library.cjs');
+const { addImageFiles, createSession, emptyLibrary, normalizeStoredSettings, restoreImageFiles, scanImageFolder, validatePlaybackOptions } = require('./library.cjs');
 
 // Integration runs can keep their temporary preferences separate from the desktop app.
 if (!app.isPackaged && process.env.STILLFRAME_USER_DATA) {
@@ -22,6 +22,7 @@ let organizerWindow = null;
 let playerWindow = null;
 let activeLibrary = null;
 let activeImagePaths = new Map();
+let deferredUnavailableSession = null;
 let playback = null;
 let playbackImagePaths = new Map();
 let mutationQueue = Promise.resolve();
@@ -47,18 +48,18 @@ function sessionFile() {
 async function readSession() {
   try {
     const saved = JSON.parse(await fs.readFile(sessionFile(), 'utf8'));
-    if (!saved || typeof saved !== 'object') return null;
-    if (saved.version === 2 && Array.isArray(saved.filePaths)) return saved;
-    if ((saved.version === 1 || saved.version === undefined) && typeof saved.folderPath === 'string') return saved;
-    return null;
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : null;
   } catch {
     return null;
   }
 }
 
-async function persistLibrary(library, imagePaths = activeImagePaths) {
+async function persistLibrary(library, imagePaths = activeImagePaths, unavailableSession = deferredUnavailableSession) {
   if (!library) throw new Error('Add image files first.');
-  const saved = createSession(library, imagePaths);
+  // Keep an unavailable collection recoverable while changing only preferences.
+  const saved = unavailableSession && library.images.length === 0
+    ? { ...unavailableSession, version: unavailableSession.version === 2 ? 2 : 1, ...normalizeStoredSettings(library) }
+    : createSession(library, imagePaths);
   const filename = sessionFile();
   const temporaryFile = `${filename}.${process.pid}.tmp`;
   await fs.mkdir(path.dirname(filename), { recursive: true });
@@ -69,6 +70,38 @@ async function persistLibrary(library, imagePaths = activeImagePaths) {
     await fs.unlink(temporaryFile).catch(() => {});
     throw new Error(`Could not save your slideshow settings: ${error.message}`);
   }
+}
+
+async function loadStoredLibrary() {
+  const saved = await readSession();
+  if (saved?.version === 2 && Array.isArray(saved.filePaths)) {
+    const restored = await restoreImageFiles(saved);
+    return {
+      ...restored,
+      deferredUnavailableSession: saved.filePaths.length > 0 && restored.library.images.length === 0 ? saved : null,
+    };
+  }
+  if (saved && (saved.version === 1 || saved.version === undefined) && typeof saved.folderPath === 'string') {
+    let restored;
+    try {
+      restored = await scanImageFolder(saved.folderPath, saved);
+    } catch {
+      return { library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: saved };
+    }
+    await persistLibrary(restored.library, restored.imagePaths, null);
+    return { ...restored, deferredUnavailableSession: null };
+  }
+  return { library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: null };
+}
+
+function commitLibraryState(restored) {
+  activeLibrary = restored.library;
+  activeImagePaths = restored.imagePaths;
+  deferredUnavailableSession = restored.deferredUnavailableSession || null;
+}
+
+async function ensureLibraryInitialized() {
+  if (!activeLibrary) commitLibraryState(await loadStoredLibrary());
 }
 
 function authorize(event, window, expectedUrl) {
@@ -185,11 +218,12 @@ function registerIpc() {
   ipcMain.handle('slideshow:add-images', (event, filePaths) => {
     authorize(event, organizerWindow, organizerUrl);
     return enqueueMutation(async () => {
-      const current = activeLibrary || emptyLibrary(await readSession());
-      const imported = await addImageFiles(filePaths, current, activeImagePaths);
+      await ensureLibraryInitialized();
+      const imported = await addImageFiles(filePaths, activeLibrary, activeImagePaths);
       await persistLibrary(imported.library, imported.imagePaths);
       activeLibrary = imported.library;
       activeImagePaths = imported.imagePaths;
+      if (activeLibrary.images.length > 0) deferredUnavailableSession = null;
       return activeLibrary;
     });
   });
@@ -197,19 +231,7 @@ function registerIpc() {
   ipcMain.handle('slideshow:restore-session', (event) => {
     authorize(event, organizerWindow, organizerUrl);
     return enqueueMutation(async () => {
-      const saved = await readSession();
-      if (!saved) return null;
-      let restored;
-      try {
-        restored = saved.version === 2
-          ? await restoreImageFiles(saved) : await scanImageFolder(saved.folderPath, saved);
-      } catch {
-        // An unavailable legacy folder should never prevent opening the app.
-        return null;
-      }
-      if (saved.version !== 2) await persistLibrary(restored.library, restored.imagePaths);
-      activeLibrary = restored.library;
-      activeImagePaths = restored.imagePaths;
+      commitLibraryState(await loadStoredLibrary());
       return activeLibrary;
     });
   });
@@ -217,7 +239,7 @@ function registerIpc() {
   ipcMain.handle('slideshow:save-session', (event, options) => {
     authorize(event, organizerWindow, organizerUrl);
     return enqueueMutation(async () => {
-      if (!activeLibrary) throw new Error('Add image files first.');
+      await ensureLibraryInitialized();
       const validated = validatePlaybackOptions(options, activeLibrary.images, { allowEmpty: true });
       const candidate = { ...activeLibrary, ...validated };
       await persistLibrary(candidate);
@@ -229,7 +251,7 @@ function registerIpc() {
   ipcMain.handle('slideshow:launch', (event, options) => {
     authorize(event, organizerWindow, organizerUrl);
     return enqueueMutation(async () => {
-      if (!activeLibrary) throw new Error('Add image files first.');
+      await ensureLibraryInitialized();
       const validated = validatePlaybackOptions(options, activeLibrary.images);
       const candidate = { ...activeLibrary, ...validated };
       await persistLibrary(candidate);

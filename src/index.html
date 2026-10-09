@@ -49,7 +49,13 @@
         <div class="content-wrap">
           <div id="alert" class="alert" role="alert" hidden><span id="alert-message"></span><button id="dismiss-alert" type="button" aria-label="Dismiss message"><svg class="icon"><use href="#icon-close" /></svg></button></div>
           <section class="collection" aria-labelledby="collection-title">
-            <div class="collection-toolbar"><div class="collection-title-group"><h1 id="collection-title">Images</h1><span id="image-count" class="count-badge">0 images</span></div><button id="reset-order" class="button subtle-button" type="button" title="Restore all imported images in filename order" disabled><svg class="icon"><use href="#icon-reset" /></svg>Reset order</button></div>
+            <div class="collection-toolbar">
+              <div class="collection-title-group"><h1 id="collection-title">Images</h1><span id="image-count" class="count-badge">0 images</span></div>
+              <div class="collection-actions">
+                <div class="thumbnail-size-control"><label for="thumbnail-size">Thumbnail size</label><input id="thumbnail-size" type="range" min="160" max="360" step="1" value="220" aria-describedby="thumbnail-size-value" disabled /><output id="thumbnail-size-value" for="thumbnail-size">220 px</output></div>
+                <button id="reset-order" class="button subtle-button" type="button" title="Restore all imported images in filename order" disabled><svg class="icon"><use href="#icon-reset" /></svg>Reset order</button>
+              </div>
+            </div>
             <div id="drop-zone" class="drop-zone is-empty" aria-label="Drop image files here to add them">
               <div class="drop-zone-icon" aria-hidden="true"><svg class="icon"><use href="#icon-add" /></svg></div>
               <div class="drop-zone-copy"><h3 id="drop-title">Drop images here</h3><p>Drag individual image files from Explorer.</p><button id="browse-images" class="browse-images-button" type="button">or browse images <svg class="icon"><use href="#icon-right" /></svg></button><span id="drop-hint" class="drop-hint">Your files stay exactly where they are.</span></div>

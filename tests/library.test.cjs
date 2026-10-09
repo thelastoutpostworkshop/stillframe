@@ -82,10 +82,10 @@ test('restoring excluded files preserves exclusions and appends genuinely new fi
 });
 
 test('stored preferences recover safely from corrupt values', () => {
-  assert.deepEqual(normalizeStoredSettings(null), { durationSeconds: 5, loop: true });
-  assert.deepEqual(normalizeStoredSettings({ durationSeconds: NaN, loop: 'yes' }), { durationSeconds: 5, loop: true });
-  assert.deepEqual(normalizeStoredSettings({ durationSeconds: 0, loop: false }), { durationSeconds: 5, loop: false });
-  assert.deepEqual(normalizeStoredSettings({ durationSeconds: 2.5, loop: false }), { durationSeconds: 2.5, loop: false });
+  assert.deepEqual(normalizeStoredSettings(null), { durationSeconds: 5, loop: true, thumbnailSize: 220 });
+  assert.deepEqual(normalizeStoredSettings({ durationSeconds: NaN, loop: 'yes' }), { durationSeconds: 5, loop: true, thumbnailSize: 220 });
+  assert.deepEqual(normalizeStoredSettings({ durationSeconds: 0, loop: false }), { durationSeconds: 5, loop: false, thumbnailSize: 220 });
+  assert.deepEqual(normalizeStoredSettings({ durationSeconds: 2.5, loop: false }), { durationSeconds: 2.5, loop: false, thumbnailSize: 220 });
 });
 
 test('playback validates settings and copies the requested image order', () => {
@@ -168,6 +168,7 @@ test('dropping excluded images adds them back after the selected order without m
   first.library.orderedIds = [first.library.images[2].id, first.library.images[0].id];
   first.library.durationSeconds = 3.5;
   first.library.loop = false;
+  first.library.thumbnailSize = 280;
   const originalLibrary = structuredClone(first.library);
   const originalPaths = [...first.imagePaths];
   const imported = await addImageFiles([files[1], files[0], files[3], files[1]], first.library, first.imagePaths);
@@ -177,6 +178,7 @@ test('dropping excluded images adds them back after the selected order without m
   assert.equal(imported.library.skippedCount, 2);
   assert.equal(imported.library.durationSeconds, 3.5);
   assert.equal(imported.library.loop, false);
+  assert.equal(imported.library.thumbnailSize, 280);
   assert.deepEqual(first.library, originalLibrary);
   assert.deepEqual([...first.imagePaths], originalPaths);
 });
@@ -186,7 +188,7 @@ test('invalid initial imports return an empty library and preserve existing pref
   const invalid = ['', null, directory, 'relative.png', path.join(directory, 'missing.png')];
   const imported = await addImageFiles(invalid, emptyLibrary({ durationSeconds: 2.5, loop: false }));
   assert.deepEqual(imported.library, {
-    images: [], orderedIds: [], durationSeconds: 2.5, loop: false, addedCount: 0, skippedCount: invalid.length,
+    images: [], orderedIds: [], durationSeconds: 2.5, loop: false, thumbnailSize: 220, addedCount: 0, skippedCount: invalid.length,
   });
   assert.equal(imported.imagePaths.size, 0);
   assert.deepEqual((await addImageFiles([])).library, emptyLibrary());
@@ -201,8 +203,9 @@ test('version 2 session stores original inventory paths independently of selecte
   imported.library.orderedIds = [imported.library.images[2].id, imported.library.images[0].id];
   imported.library.durationSeconds = 17;
   imported.library.loop = false;
+  imported.library.thumbnailSize = 310;
   const saved = createSession(imported.library, imported.imagePaths);
-  assert.deepEqual(Object.keys(saved).sort(), ['durationSeconds', 'filePaths', 'loop', 'orderedIds', 'version']);
+  assert.deepEqual(Object.keys(saved).sort(), ['durationSeconds', 'filePaths', 'loop', 'orderedIds', 'thumbnailSize', 'version']);
   assert.equal(saved.version, 2);
   assert.deepEqual(saved.filePaths, await Promise.all(files.map((filePath) => fs.realpath(filePath))));
   assert.deepEqual(saved.orderedIds, imported.library.orderedIds);
@@ -212,6 +215,7 @@ test('version 2 session stores original inventory paths independently of selecte
   assert.deepEqual(restored.library.orderedIds, saved.orderedIds);
   assert.equal(restored.library.durationSeconds, 17);
   assert.equal(restored.library.loop, false);
+  assert.equal(restored.library.thumbnailSize, 310);
 });
 
 test('restoration drops missing paths, preserves exclusions, and never scans nearby new images', async (t) => {
@@ -252,4 +256,42 @@ test('legacy folder migration preserves IDs, order and exclusions before becomin
   assert.deepEqual(restored.library.images, migrated.library.images);
   assert.equal(restored.library.durationSeconds, 9);
   assert.equal(restored.library.loop, false);
+  assert.equal(restored.library.thumbnailSize, 220);
+});
+
+test('thumbnail size preferences default safely and accept only whole pixels in the supported range', () => {
+  for (const thumbnailSize of [undefined, null, NaN, Infinity, '220', 159, 361, 220.5]) {
+    assert.equal(normalizeStoredSettings({ thumbnailSize }).thumbnailSize, 220);
+  }
+  for (const thumbnailSize of [160, 220, 297, 360]) {
+    assert.equal(normalizeStoredSettings({ thumbnailSize }).thumbnailSize, thumbnailSize);
+  }
+});
+
+test('optional thumbnail size updates validate strictly and omission preserves the current size', () => {
+  const current = { ...emptyLibrary({ thumbnailSize: 300 }), images, orderedIds: ['c', 'a'] };
+  const playbackOptions = { orderedIds: ['a', 'c'], durationSeconds: 3, loop: false };
+  const launched = { ...current, ...validatePlaybackOptions(playbackOptions, images) };
+  assert.equal(launched.thumbnailSize, 300, 'Launching without a size must keep the organizer preference');
+  for (const thumbnailSize of [160, 297, 360]) {
+    const validated = validatePlaybackOptions({ ...playbackOptions, thumbnailSize }, images);
+    assert.equal(validated.thumbnailSize, thumbnailSize);
+  }
+  for (const thumbnailSize of [null, NaN, Infinity, '220', 159, 361, 220.5]) {
+    assert.throws(() => validatePlaybackOptions({ ...playbackOptions, thumbnailSize }, images), /thumbnail/);
+  }
+});
+
+test('thumbnail preference persists with an empty collection and old version 2 sessions restore at default size', async () => {
+  const empty = emptyLibrary({ durationSeconds: 8, loop: false, thumbnailSize: 340 });
+  const options = validatePlaybackOptions({ orderedIds: [], durationSeconds: 8, loop: false, thumbnailSize: 180 }, [], { allowEmpty: true });
+  const updated = { ...empty, ...options };
+  const saved = createSession(updated, new Map());
+  assert.equal(saved.thumbnailSize, 180);
+  assert.deepEqual(saved.filePaths, []);
+  assert.equal((await restoreImageFiles(saved)).library.thumbnailSize, 180);
+  delete saved.thumbnailSize;
+  assert.equal((await restoreImageFiles(saved)).library.thumbnailSize, 220);
+  saved.thumbnailSize = 500;
+  assert.equal((await restoreImageFiles(saved)).library.thumbnailSize, 220);
 });

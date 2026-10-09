@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 const SUPPORTED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif']);
-const DEFAULT_SETTINGS = Object.freeze({ durationSeconds: 5, loop: true });
+const DEFAULT_SETTINGS = Object.freeze({ durationSeconds: 5, loop: true, thumbnailSize: 220 });
 const filenameCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
 function isSupportedImage(filename) {
@@ -120,6 +120,10 @@ function normalizeStoredSettings(settings = {}) {
       && settings.durationSeconds <= 3600
       ? settings.durationSeconds : DEFAULT_SETTINGS.durationSeconds,
     loop: typeof settings.loop === 'boolean' ? settings.loop : DEFAULT_SETTINGS.loop,
+    thumbnailSize: Number.isInteger(settings.thumbnailSize)
+      && settings.thumbnailSize >= 160
+      && settings.thumbnailSize <= 360
+      ? settings.thumbnailSize : DEFAULT_SETTINGS.thumbnailSize,
   };
 }
 
@@ -169,6 +173,10 @@ function validatePlaybackOptions(options, images, { allowEmpty = false } = {}) {
   if (typeof loop !== 'boolean') {
     throw new Error('The repeat setting must be true or false.');
   }
+  if (options.thumbnailSize !== undefined && (!Number.isInteger(options.thumbnailSize)
+    || options.thumbnailSize < 160 || options.thumbnailSize > 360)) {
+    throw new Error('Choose a whole-number thumbnail size between 160 and 360 pixels.');
+  }
 
   const knownIds = new Set(images.map((image) => image.id));
   const seen = new Set();
@@ -181,7 +189,10 @@ function validatePlaybackOptions(options, images, { allowEmpty = false } = {}) {
     }
     seen.add(id);
   }
-  return { orderedIds: [...orderedIds], durationSeconds, loop };
+  return {
+    orderedIds: [...orderedIds], durationSeconds, loop,
+    ...(options.thumbnailSize !== undefined ? { thumbnailSize: options.thumbnailSize } : {}),
+  };
 }
 
 // Retained only to migrate an existing version 1 folder session once.
