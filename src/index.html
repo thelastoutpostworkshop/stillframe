@@ -10,7 +10,7 @@
   </head>
   <body>
     <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-      <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 10h18"/></symbol>
+      <symbol id="icon-add" viewBox="0 0 24 24"><rect x="3" y="5" width="15" height="16" rx="3"/><path d="m3 17 4-4 4 4 3-5 4 6M19 2v6M16 5h6"/></symbol>
       <symbol id="icon-play" viewBox="0 0 24 24"><path d="m9 5 11 7-11 7Z"/></symbol>
       <symbol id="icon-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
       <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m3 17 5-5 4 4 4-6 5 7"/></symbol>
@@ -31,9 +31,10 @@
         <div class="sidebar-intro"><span class="eyebrow">MAKE ROOM FOR THE MOMENT</span><p>A little less scrolling.<br />A little more seeing.</p></div>
         <section class="sidebar-section">
           <div class="section-label"><span class="step-number">01</span><h2>Your collection</h2></div>
-          <button id="choose-folder" class="button folder-button" type="button"><svg class="icon"><use href="#icon-folder" /></svg><span>Choose image folder</span></button>
-          <div id="folder-details" class="folder-details" hidden><div class="folder-heading"><svg class="icon"><use href="#icon-folder" /></svg><strong id="folder-name"></strong></div><p id="folder-path"></p><button id="reload-folder" class="text-button" type="button"><svg class="icon"><use href="#icon-reset" /></svg>Reload collection</button></div>
-          <p class="support-note">JPG, PNG, WebP, GIF, BMP &amp; AVIF<br />Images stay on your computer.</p>
+          <button id="add-images" class="button add-images-button" type="button"><svg class="icon"><use href="#icon-add" /></svg><span>Add images</span></button>
+          <input id="image-files" type="file" accept=".jpg,.jpeg,.png,.webp,.gif,.bmp,.avif" multiple hidden aria-label="Choose images to add" />
+          <p class="support-note">Or drag image files from Explorer.<br />JPG, PNG, WebP, GIF, BMP &amp; AVIF</p>
+          <div class="originals-note"><svg class="icon"><use href="#icon-check" /></svg><span>Your original files stay untouched.</span></div>
         </section>
         <section class="sidebar-section playback-settings">
           <div class="section-label"><span class="step-number">02</span><h2>Set the pace</h2></div>
@@ -52,11 +53,15 @@
           <div id="alert" class="alert" role="alert" hidden><span id="alert-message"></span><button id="dismiss-alert" type="button" aria-label="Dismiss message"><svg class="icon"><use href="#icon-close" /></svg></button></div>
           <section class="collection" aria-labelledby="collection-title">
             <div class="collection-toolbar"><div class="collection-title-group"><h2 id="collection-title">The lineup</h2><span id="image-count" class="count-badge">0 images</span></div><button id="reset-order" class="button subtle-button" type="button" title="Restore all imported images in filename order" disabled><svg class="icon"><use href="#icon-reset" /></svg>Reset order</button></div>
-            <div id="empty-state" class="empty-state"><div class="empty-art" aria-hidden="true"><div class="art-frame art-frame-back"></div><div class="art-frame art-frame-front"><svg viewBox="0 0 180 135"><circle cx="130" cy="35" r="14"/><path d="m0 115 55-60 48 50 28-30 49 50v20H0Z"/></svg></div><span class="art-spark art-spark-one">+</span><span class="art-spark art-spark-two">+</span></div><h3>A good story starts with a folder.</h3><p>Choose a folder of images to build your slideshow.<br />You can drag them into any order you like.</p><button id="empty-choose-folder" class="button primary-button" type="button"><svg class="icon"><use href="#icon-folder" /></svg>Choose your images</button><span class="empty-footnote">Your files stay exactly where they are.</span></div>
+            <div id="drop-zone" class="drop-zone is-empty" aria-label="Drop image files here to add them">
+              <div class="empty-art" aria-hidden="true"><div class="art-frame art-frame-back"></div><div class="art-frame art-frame-front"><svg viewBox="0 0 180 135"><circle cx="130" cy="35" r="14"/><path d="m0 115 55-60 48 50 28-30 49 50v20H0Z"/></svg></div><span class="art-spark art-spark-one">+</span><span class="art-spark art-spark-two">+</span></div>
+              <div class="drop-zone-icon" aria-hidden="true"><svg class="icon"><use href="#icon-add" /></svg></div>
+              <div class="drop-zone-copy"><h3 id="drop-title">Drop images here</h3><p>Drag individual image files from Explorer.</p><button id="browse-images" class="browse-images-button" type="button">or browse images <svg class="icon"><use href="#icon-right" /></svg></button><span id="drop-hint" class="drop-hint">Your files stay exactly where they are.</span></div>
+            </div>
+            <div id="import-feedback" class="import-feedback" role="status" hidden></div>
             <div id="loading-state" class="loading-state" role="status" hidden><div class="spinner"></div><h3>Gathering your images…</h3><p>Getting everything ready for your lineup.</p></div>
-            <div id="no-images-state" class="empty-state no-images-state" hidden><div class="no-images-icon"><svg class="icon"><use href="#icon-image" /></svg></div><h3 id="no-images-title">No images in this folder yet.</h3><p id="no-images-message">Add supported images to this folder and reload,<br />or choose another collection.</p><button id="no-images-choose-folder" class="button primary-button" type="button"><svg class="icon"><use href="#icon-folder" /></svg>Choose another folder</button></div>
             <div id="lineup" class="image-grid" aria-label="Images in slideshow order" hidden></div>
-            <div id="collection-hint" class="collection-hint" hidden><span><svg class="icon"><use href="#icon-grip" /></svg>Drag to arrange, or use the arrows on each image.</span><span>Original files are never changed.</span></div>
+            <div id="collection-hint" class="collection-hint" hidden><span><svg class="icon"><use href="#icon-grip" /></svg>Drag to arrange, or use the arrows on each image.</span><span>Previews use your original images.</span></div>
           </section>
           <section class="launch-panel" aria-label="Launch your slideshow"><div class="launch-copy"><div class="launch-icon"><svg class="icon"><use href="#icon-fullscreen" /></svg></div><div><h2>Ready for the big screen?</h2><p id="runtime-summary">Choose your images to get started.</p></div></div><button id="launch" class="button launch-button" type="button" disabled><svg class="icon"><use href="#icon-play" /></svg>Launch slideshow</button></section>
           <footer class="keyboard-help"><span>When the slideshow is playing</span><span><kbd>Esc</kbd> Exit</span><span><kbd>Space</kbd> Pause</span><span><kbd>←</kbd><kbd>→</kbd> Navigate</span></footer>

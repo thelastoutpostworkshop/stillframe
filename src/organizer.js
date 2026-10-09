@@ -3,10 +3,10 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const controls = {
-    folder: $("choose-folder"), emptyFolder: $("empty-choose-folder"), noImagesFolder: $("no-images-choose-folder"),
-    folderDetails: $("folder-details"), folderName: $("folder-name"), folderPath: $("folder-path"), reload: $("reload-folder"),
+    addImages: $("add-images"), imageFiles: $("image-files"), browseImages: $("browse-images"),
+    dropZone: $("drop-zone"), dropTitle: $("drop-title"), dropHint: $("drop-hint"), feedback: $("import-feedback"),
     duration: $("duration"), durationField: $("duration-field"), durationError: $("duration-error"), loop: $("loop"),
-    empty: $("empty-state"), loading: $("loading-state"), noImages: $("no-images-state"), noImagesTitle: $("no-images-title"), noImagesMessage: $("no-images-message"), lineup: $("lineup"),
+    loading: $("loading-state"), lineup: $("lineup"),
     hint: $("collection-hint"), count: $("image-count"), reset: $("reset-order"), launch: $("launch"),
     runtime: $("runtime-summary"), alert: $("alert"), alertMessage: $("alert-message"), dismiss: $("dismiss-alert"),
     status: $("save-status"), announcer: $("announcer"),
@@ -25,6 +25,10 @@
   let lastValidDurationSeconds = 5;
   let closingAllowed = false;
   let closeInProgress = false;
+  let importQueue = Promise.resolve();
+  let pendingImports = 0;
+  let externalDragDepth = 0;
+  let initializationPromise = Promise.resolve();
 
   const api = window.slideshow;
 
@@ -87,7 +91,7 @@
     controls.count.textContent = `${count} ${count === 1 ? "image" : "images"}`;
     controls.reset.disabled = !library || !library.images.length || isLoading;
     controls.launch.disabled = !count || duration === null || isLoading || isLaunching;
-    if (!count) controls.runtime.textContent = library?.images.length ? "Reset order or reload your collection to bring your images back." : library ? "Add images or reload your collection to get started." : "Choose your images to get started.";
+    if (!count) controls.runtime.textContent = library?.images.length ? "Add more images or use Reset order to bring your lineup back." : "Add your images to get started.";
     else if (duration === null) controls.runtime.textContent = "Choose a valid time per image to launch.";
     else controls.runtime.textContent = `${count} ${count === 1 ? "image" : "images"} · ${formatDuration(count * duration)} per ${controls.loop.checked ? "loop" : "slideshow"} · Fullscreen`;
     controls.launch.replaceChildren(icon("play"), document.createTextNode(isLaunching ? "Launching…" : "Launch slideshow"));
@@ -95,29 +99,24 @@
 
   function setLoading(loading) {
     isLoading = loading;
-    controls.folder.disabled = loading;
-    controls.emptyFolder.disabled = loading;
-    controls.noImagesFolder.disabled = loading;
-    controls.reload.disabled = loading;
+    controls.addImages.disabled = loading;
+    controls.browseImages.disabled = loading;
+    controls.dropZone.setAttribute("aria-busy", String(loading));
     renderStates();
     refreshSummary();
   }
 
   function renderStates() {
     controls.loading.hidden = !isLoading;
-    controls.empty.hidden = isLoading || library !== null;
-    controls.noImages.hidden = isLoading || library === null || orderedIds.length !== 0;
     controls.lineup.hidden = isLoading || orderedIds.length === 0;
     controls.hint.hidden = isLoading || orderedIds.length === 0;
-    controls.folderDetails.hidden = library === null;
-    const hasRemovedImages = library && library.images.length > 0 && orderedIds.length === 0;
-    controls.noImagesTitle.textContent = hasRemovedImages ? "Your lineup is empty." : "No images in this folder yet.";
-    controls.noImagesMessage.textContent = hasRemovedImages ? "Use Reset order to bring your images back, or reload your collection to start fresh." : "Add supported images directly to this folder and reload, or choose another collection.";
-    controls.noImagesFolder.replaceChildren(icon(hasRemovedImages ? "reset" : "folder"), document.createTextNode(hasRemovedImages ? "Restore your images" : "Choose another folder"));
+    controls.dropZone.classList.toggle("is-empty", !isLoading && orderedIds.length === 0);
+    controls.dropZone.classList.toggle("is-loading", isLoading);
+    controls.dropHint.textContent = library?.images.length && orderedIds.length === 0 ? "Drop more images, or use Reset order to restore your lineup." : "Your files stay exactly where they are.";
   }
 
   function normalizeLibrary(next) {
-    if (!next || !Array.isArray(next.images)) throw new Error("This folder could not be opened. Please choose it again.");
+    if (!next || !Array.isArray(next.images)) throw new Error("Your images could not be loaded. Please add them again.");
     const seen = new Set();
     const images = next.images.filter((item) => {
       if (!item || typeof item.id !== "string" || typeof item.name !== "string" || typeof item.src !== "string" || seen.has(item.id)) return false;
@@ -133,9 +132,6 @@
   function applyLibrary(next, keepPreferences = false) {
     library = normalizeLibrary(next);
     orderedIds = [...library.orderedIds];
-    controls.folderName.textContent = library.folderName || "Image collection";
-    controls.folderPath.textContent = library.folderPath || "";
-    controls.folderPath.title = library.folderPath || "";
     if (!keepPreferences) {
       const duration = Number(library.durationSeconds);
       controls.duration.value = Number.isFinite(duration) && duration >= 1 && duration <= 3600 ? String(duration) : "5";
@@ -152,7 +148,7 @@
   function saveSession(immediate = false) {
     clearTimeout(saveTimer);
     saveTimer = null;
-    if (!library || !api) return Promise.resolve();
+    if (!library || !api) return Promise.resolve(true);
     const duration = durationValue();
     if (duration !== null) lastValidDurationSeconds = duration;
     sessionDirty = true;
@@ -168,16 +164,18 @@
             sessionDirty = false;
             setStatus("Saved on this computer");
           }
+          return true;
         } catch (error) {
           if (version === savedVersion) setStatus("Changes need saving");
           showError(error, "Your preferences could not be saved. Please try again.");
+          return false;
         }
       }).finally(() => { pendingSaves -= 1; });
       return saveQueue;
     };
     if (immediate) return enqueue();
     saveTimer = setTimeout(() => { saveTimer = null; enqueue(); }, 350);
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
 
   function moveImage(id, targetIndex, focusDirection) {
@@ -205,10 +203,10 @@
     renderStates();
     refreshSummary();
     saveSession();
-    announce(`${image.name} removed from the slideshow. Reload the collection to bring it back.`);
+    announce(`${image.name} removed from the slideshow. Drop it again or use Reset order to bring it back.`);
     const next = controls.lineup.children[Math.min(index, orderedIds.length - 1)];
     if (next) next.querySelector(".remove-image").focus();
-    else controls.reload.focus();
+    else controls.addImages.focus();
   }
 
   function createMoveButton(image, index, direction) {
@@ -238,16 +236,16 @@
       card.setAttribute("aria-label", `Image ${index + 1} of ${orderedIds.length}: ${image.name}`);
       const preview = document.createElement("div");
       preview.className = "image-card-preview";
-      const thumbnail = document.createElement("img");
-      thumbnail.src = image.src;
-      thumbnail.alt = image.name;
-      thumbnail.loading = "lazy";
-      thumbnail.draggable = false;
-      thumbnail.addEventListener("error", () => {
+      const originalImage = document.createElement("img");
+      originalImage.src = image.src;
+      originalImage.alt = image.name;
+      originalImage.loading = "lazy";
+      originalImage.draggable = false;
+      originalImage.addEventListener("error", () => {
         const error = document.createElement("span");
         error.className = "image-error";
         error.textContent = "Preview unavailable";
-        thumbnail.replaceWith(error);
+        originalImage.replaceWith(error);
       }, { once: true });
       const order = document.createElement("span");
       order.className = "order-badge";
@@ -260,7 +258,7 @@
       remove.title = "Remove from slideshow (keeps the original file)";
       remove.append(icon("close"));
       remove.addEventListener("click", () => removeImage(id));
-      preview.append(thumbnail, order, remove);
+      preview.append(originalImage, order, remove);
       const details = document.createElement("div");
       details.className = "image-card-details";
       const name = document.createElement("p");
@@ -307,44 +305,58 @@
     controls.lineup.replaceChildren(fragment);
   }
 
-  async function chooseFolder() {
-    if (!api || isLoading) return;
-    controls.alert.hidden = true;
-    setLoading(true);
-    try {
-      await saveSession(true);
-      const next = await api.chooseFolder();
-      if (next) {
-        const keepPreferences = library === null;
-        applyLibrary(next, keepPreferences);
-        await saveSession(true);
-        announce(`${orderedIds.length} images loaded. Your collection is ready to arrange.`);
-      }
-    } catch (error) {
-      showError(error, "The folder could not be opened. Please choose another folder.");
-    } finally { setLoading(false); }
+  function browseImages() {
+    if (!isLoading && !closeInProgress) controls.imageFiles.click();
   }
 
-  async function reloadCollection() {
-    if (!api || !library || isLoading) return;
-    controls.alert.hidden = true;
+  function showImportFeedback(addedCount, skippedCount) {
+    const added = Number.isInteger(addedCount) && addedCount >= 0 ? addedCount : 0;
+    const skipped = Number.isInteger(skippedCount) && skippedCount >= 0 ? skippedCount : 0;
+    controls.feedback.dataset.addedCount = String(added);
+    controls.feedback.dataset.skippedCount = String(skipped);
+    controls.feedback.classList.toggle("has-skipped", skipped > 0);
+    const message = `${added ? `${added} ${added === 1 ? "image" : "images"} added to your lineup.` : "No new images added."}${skipped ? ` ${skipped} ${skipped === 1 ? "file" : "files"} skipped: unsupported, folders, or already added.` : ""}`;
+    controls.feedback.replaceChildren(icon(added ? "check" : "image"), document.createTextNode(message));
+    controls.feedback.hidden = false;
+    announce(message);
+  }
+
+  function addFiles(files) {
+    if (!files.length || !api || closeInProgress) return Promise.resolve();
+    pendingImports += 1;
     setLoading(true);
-    try {
-      await saveSession(true);
-      const next = await api.restoreSession();
-      if (next) {
-        const restored = normalizeLibrary(next);
-        const existing = new Set(orderedIds);
-        const restoredIds = new Set(restored.images.map((image) => image.id));
-        const surviving = orderedIds.filter((id) => restoredIds.has(id));
-        const additions = restored.images.filter((image) => !existing.has(image.id)).sort((a, b) => collator.compare(a.name, b.name)).map((image) => image.id);
-        restored.orderedIds = [...surviving, ...additions];
-        applyLibrary(restored, true);
+    importQueue = importQueue.catch(() => {}).then(async () => {
+      await initializationPromise;
+      controls.alert.hidden = true;
+      controls.feedback.hidden = true;
+      try {
+        if (!await saveSession(true)) return;
+        const previousOrder = [...orderedIds];
+        const next = normalizeLibrary(await api.addFiles(files));
+        const availableIds = new Set(next.images.map((image) => image.id));
+        const previousIds = new Set(previousOrder);
+        next.orderedIds = [...previousOrder.filter((id) => availableIds.has(id)), ...next.orderedIds.filter((id) => !previousIds.has(id))];
+        applyLibrary(next, true);
         await saveSession(true);
-        announce(`Collection reloaded. ${orderedIds.length} images available.`);
-      } else showError(null, "This folder is no longer available. Choose the folder again.");
-    } catch (error) { showError(error, "The collection could not be reloaded. Choose the folder again."); }
-    finally { setLoading(false); }
+        showImportFeedback(next.addedCount, next.skippedCount);
+      } catch (error) {
+        showError(error, "These images could not be added. Please try again.");
+      } finally {
+        pendingImports -= 1;
+        if (pendingImports === 0) setLoading(false);
+      }
+    });
+    return importQueue;
+  }
+
+  function isFileDrag(event) {
+    return Array.from(event.dataTransfer?.types || []).includes("Files");
+  }
+
+  function clearExternalDrag() {
+    externalDragDepth = 0;
+    controls.dropZone.classList.remove("is-dragging-over");
+    document.body.classList.remove("receiving-files");
   }
 
   async function launch() {
@@ -359,13 +371,41 @@
     finally { isLaunching = false; refreshSummary(); }
   }
 
-  controls.folder.addEventListener("click", chooseFolder);
-  controls.emptyFolder.addEventListener("click", chooseFolder);
-  controls.noImagesFolder.addEventListener("click", () => {
-    if (library?.images.length && !orderedIds.length) controls.reset.click();
-    else chooseFolder();
+  controls.addImages.addEventListener("click", browseImages);
+  controls.browseImages.addEventListener("click", browseImages);
+  controls.imageFiles.addEventListener("change", () => {
+    const files = Array.from(controls.imageFiles.files || []);
+    controls.imageFiles.value = "";
+    addFiles(files);
   });
-  controls.reload.addEventListener("click", reloadCollection);
+  document.addEventListener("dragenter", (event) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    externalDragDepth += 1;
+    controls.dropZone.classList.add("is-dragging-over");
+    document.body.classList.add("receiving-files");
+  });
+  document.addEventListener("dragover", (event) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    controls.dropZone.classList.add("is-dragging-over");
+    document.body.classList.add("receiving-files");
+  });
+  document.addEventListener("dragleave", (event) => {
+    if (!isFileDrag(event) && !externalDragDepth) return;
+    externalDragDepth = Math.max(0, externalDragDepth - 1);
+    if (!externalDragDepth || (!event.relatedTarget && (event.target === document.documentElement || event.target === document.body))) clearExternalDrag();
+  });
+  document.addEventListener("drop", (event) => {
+    event.preventDefault();
+    const hasFiles = isFileDrag(event);
+    clearExternalDrag();
+    if (!hasFiles) return;
+    event.stopPropagation();
+    addFiles(Array.from(event.dataTransfer.files || []));
+  }, true);
+  document.addEventListener("dragend", clearExternalDrag);
   controls.launch.addEventListener("click", launch);
   controls.dismiss.addEventListener("click", () => { controls.alert.hidden = true; });
   controls.reset.addEventListener("click", () => {
@@ -382,7 +422,7 @@
   controls.loop.addEventListener("change", () => { refreshSummary(); saveSession(); });
   document.querySelector(".brand").addEventListener("click", (event) => { event.preventDefault(); window.scrollTo({ top: 0, behavior: "smooth" }); });
   window.addEventListener("beforeunload", (event) => {
-    if (closingAllowed || (!sessionDirty && !saveTimer && pendingSaves === 0)) return;
+    if (closingAllowed || (!sessionDirty && !saveTimer && pendingSaves === 0 && pendingImports === 0)) return;
     // Electron cancels closing when returnValue is false, without a browser prompt.
     event.preventDefault();
     event.returnValue = false;
@@ -390,6 +430,7 @@
     closeInProgress = true;
     (async () => {
       try {
+        await importQueue;
         await saveSession(true);
         await saveQueue;
       } catch {
@@ -404,16 +445,16 @@
   async function initialize() {
     refreshSummary();
     if (!api) {
-      showError(null, "Open Stillframe through the desktop app to choose an image folder.");
+      showError(null, "Open Stillframe through the desktop app to add images.");
       return;
     }
     setLoading(true);
     try {
       const restored = await api.restoreSession();
       if (restored) applyLibrary(restored);
-    } catch (error) { showError(error, "Your previous collection could not be restored. Choose a folder to start again."); }
-    finally { setLoading(false); }
+    } catch (error) { showError(error, "Your previous collection could not be restored. Add your images to start again."); }
+    finally { setLoading(pendingImports > 0); }
   }
 
-  initialize();
+  initializationPromise = initialize();
 })();

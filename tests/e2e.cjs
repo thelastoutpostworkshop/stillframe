@@ -6,6 +6,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const crypto = require('node:crypto');
 const { _electron: electron } = require('playwright');
 
 const appRoot = path.resolve(__dirname, '..');
@@ -98,11 +99,29 @@ async function openPlayer(application, organizer, { awaitImage = true } = {}) {
   return player;
 }
 
-async function chooseFolder(application, organizer, folder) {
-  await application.evaluate(({ dialog }, selectedFolder) => {
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [selectedFolder] });
-  }, folder);
-  await organizer.locator('#choose-folder').click();
+async function nativeFiles(organizer, filePaths) {
+  await organizer.evaluate(() => {
+    if (document.getElementById('smoke-native-files')) return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.hidden = true;
+    input.id = 'smoke-native-files';
+    document.body.append(input);
+  });
+  await organizer.locator('#smoke-native-files').setInputFiles(filePaths);
+}
+
+async function dropFiles(organizer, filePaths) {
+  await nativeFiles(organizer, filePaths);
+  await organizer.evaluate(() => {
+    const transfer = new DataTransfer();
+    for (const file of document.getElementById('smoke-native-files').files) transfer.items.add(file);
+    const target = document.getElementById('drop-zone');
+    for (const type of ['dragenter', 'dragover', 'drop']) {
+      target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    }
+  });
 }
 
 async function closeOrganizerNormally(application, organizer) {
@@ -115,6 +134,38 @@ async function closeOrganizerNormally(application, organizer) {
 
 async function filenames(organizer) {
   return organizer.locator('.image-card .image-name').allTextContents();
+}
+
+async function cardIds(organizer) {
+  return organizer.locator('.image-card').evaluateAll((cards) => cards.map((card) => card.dataset.imageId));
+}
+
+async function waitForIds(organizer, expected, description) {
+  await eventually(() => cardIds(organizer), (ids) => JSON.stringify(ids) === JSON.stringify(expected), description);
+}
+
+async function snapshotDirectory(directory) {
+  const entries = [];
+  async function visit(current) {
+    const children = await fs.readdir(current, { withFileTypes: true });
+    for (const child of children) {
+      const fullPath = path.join(current, child.name);
+      const relative = path.relative(directory, fullPath);
+      if (child.isDirectory()) { entries.push({ path: relative, directory: true }); await visit(fullPath); }
+      else if (child.isFile()) {
+        const [data, stat] = await Promise.all([fs.readFile(fullPath), fs.stat(fullPath)]);
+        entries.push({ path: relative, sha256: crypto.createHash('sha256').update(data).digest('hex'), size: stat.size, modified: stat.mtimeMs });
+      }
+    }
+  }
+  await visit(directory);
+  return entries.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+async function assertNoThumbnails(userDataDirectory) {
+  const files = await snapshotDirectory(userDataDirectory);
+  const thumbnailFiles = files.filter((file) => !file.directory && (/\.(?:png|jpe?g|webp|gif|bmp|avif|ico)$/i.test(file.path) || /thumbnail|thumbs/i.test(file.path)));
+  assert.deepEqual(thumbnailFiles, [], 'The app must not create thumbnail image files in user data');
 }
 
 async function playerState(player) {
@@ -165,76 +216,99 @@ async function escapePlayer(player, application) {
 
 async function main() {
   const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'stillframe-smoke-'));
-  const fixtureDirectory = path.join(temporaryDirectory, 'Images #100% étude');
-  const emptyDirectory = path.join(temporaryDirectory, 'No supported images');
+  const sourceDirectory = path.join(temporaryDirectory, 'originals');
+  const primaryDirectory = path.join(sourceDirectory, 'Photos #100% étude');
+  const secondaryDirectory = path.join(sourceDirectory, 'A different folder');
+  const legacyDirectory = path.join(sourceDirectory, 'Legacy folder');
   const userDataDirectory = path.join(temporaryDirectory, 'user-data');
+  const legacyUserDataDirectory = path.join(temporaryDirectory, 'legacy-user-data');
   let application;
   let organizer;
   try {
-    await fs.mkdir(fixtureDirectory);
-    await fs.mkdir(emptyDirectory);
-    await fs.writeFile(path.join(emptyDirectory, 'readme.txt'), 'A folder with no supported images.');
+    await fs.mkdir(primaryDirectory, { recursive: true });
+    await fs.mkdir(secondaryDirectory);
+    await fs.mkdir(legacyDirectory);
     await fs.mkdir(artifactDirectory, { recursive: true });
-    // Write in reverse order so insertion order cannot masquerade as natural sort.
     for (const name of [...expectedNames].reverse()) {
-      await fs.writeFile(path.join(fixtureDirectory, name), png);
+      await fs.writeFile(path.join(primaryDirectory, name), png);
+      await fs.writeFile(path.join(legacyDirectory, name), png);
     }
-    await fs.writeFile(path.join(fixtureDirectory, 'not-an-image.txt'), 'This must be ignored.');
-    await fs.mkdir(path.join(fixtureDirectory, 'subfolder'));
-    await fs.writeFile(path.join(fixtureDirectory, 'subfolder', 'nested.png'), png);
+    await fs.writeFile(path.join(secondaryDirectory, expectedNames[0]), png);
+    const unsupportedPath = path.join(primaryDirectory, 'not-an-image.txt');
+    await fs.writeFile(unsupportedPath, 'This must be skipped without changing the source.');
+    await fs.mkdir(path.join(primaryDirectory, 'subfolder'));
+    await fs.writeFile(path.join(primaryDirectory, 'subfolder', 'never-imported.png'), png);
+    const sourceBefore = await snapshotDirectory(sourceDirectory);
+    const primaryPaths = await Promise.all(expectedNames.map((name) => fs.realpath(path.join(primaryDirectory, name))));
+    const secondaryPath = await fs.realpath(path.join(secondaryDirectory, expectedNames[0]));
+    const imageId = (filePath) => crypto.createHash('sha256').update(process.platform === 'win32' ? path.resolve(filePath).toLowerCase() : path.resolve(filePath)).digest('hex');
+    const primaryIds = primaryPaths.map(imageId);
+    const secondaryId = imageId(secondaryPath);
 
     ({ application, organizer } = await launchApplication(userDataDirectory));
     assert.match(await organizer.title(), /Stillframe/);
-    await chooseFolder(application, organizer, fixtureDirectory);
-    await eventually(() => filenames(organizer), (names) => names.length === 3, 'Expected three supported, top-level images');
-    assert.deepEqual(await filenames(organizer), expectedNames, 'Images must sort by filename naturally');
-    await eventually(
-      () => organizer.locator('.image-card img').evaluateAll((images) => images.length === 3 && images.every((image) => image.complete && image.naturalWidth > 0)),
-      Boolean,
-      'All organizer previews must decode successfully',
-    );
+    assert.equal(await organizer.locator('#launch').isDisabled(), true);
+    // setInputFiles uses DOM.setFileInputFiles: these Files retain their real paths.
+    await organizer.locator('#image-files').setInputFiles([primaryPaths[1], primaryPaths[0]]);
+    await waitForIds(organizer, [primaryIds[1], primaryIds[0]], 'The native file input must import individual originals in selected order');
+    assert.deepEqual(await filenames(organizer), [expectedNames[1], expectedNames[0]]);
 
-    const restored = await organizer.evaluate(() => window.slideshow.restoreSession());
-    assert.equal(restored.folderPath, fixtureDirectory);
-    assert.deepEqual(restored.images.map((image) => image.name), expectedNames);
-    assert.equal(restored.images.every((image) => image.src.startsWith('slideshow-media://image/')), true);
-    await application.evaluate(({ dialog }) => {
-      dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
-    });
-    await organizer.locator('#choose-folder').click();
-    assert.deepEqual(await filenames(organizer), expectedNames, 'Canceling the chooser must keep the current folder');
+    // A separate native-backed input feeds external DragEvents through DataTransfer.
+    // The same filename in another directory must remain a distinct image.
+    const mixedDrop = [primaryPaths[2], secondaryPath, unsupportedPath, primaryPaths[1]];
+    await dropFiles(organizer, mixedDrop);
+    const importedIds = [primaryIds[1], primaryIds[0], primaryIds[2], secondaryId];
+    await waitForIds(organizer, importedIds, 'External file drops must append valid new images and skip duplicate/unsupported inputs');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-added-count'), '2');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-skipped-count'), '2');
+    assert.equal(new Set(await cardIds(organizer)).size, 4);
+    assert.equal((await filenames(organizer)).filter((name) => name === expectedNames[0]).length, 2);
+    await eventually(
+      () => organizer.locator('.image-card img').evaluateAll((images) => images.length === 4 && images.every((image) => image.complete && image.naturalWidth === 320 && image.naturalHeight === 240)),
+      Boolean,
+      'All previews must load directly from the original images',
+    );
+    const duplicateResult = await organizer.evaluate(() => window.slideshow.addFiles(Array.from(document.getElementById('smoke-native-files').files)));
+    assert.equal(duplicateResult.addedCount, 0);
+    assert.equal(duplicateResult.skippedCount, mixedDrop.length);
+    assert.equal(duplicateResult.images.length, 4);
+    assert.deepEqual(duplicateResult.orderedIds, importedIds);
+    assert.equal(duplicateResult.images.every((image) => image.src.startsWith('slideshow-media://image/')), true);
     await assert.rejects(
       organizer.evaluate(() => window.slideshow.launch({ orderedIds: [], durationSeconds: 1, loop: false })),
       /image|empty|order/i,
       'An empty selection must not open playback',
     );
 
-    const chosenNames = [expectedNames[2], expectedNames[0], expectedNames[1]];
-    await organizer.locator('.image-card').nth(2).dragTo(organizer.locator('.image-card').nth(0));
-    assert.deepEqual(await filenames(organizer), chosenNames, 'Dragging must reorder the images');
+    await organizer.locator('.image-card').nth(3).dragTo(organizer.locator('.image-card').nth(0));
+    assert.deepEqual(await cardIds(organizer), [secondaryId, ...importedIds.slice(0, 3)], 'Internal dragging must reorder rather than import images');
     await organizer.locator('#reset-order').click();
-    assert.deepEqual(await filenames(organizer), expectedNames, 'Reset must restore natural filename order');
-    await organizer.locator('.image-card').nth(2).getByRole('button', { name: /earlier/i }).click();
-    await organizer.locator('.image-card').nth(1).getByRole('button', { name: /earlier/i }).click();
-    assert.deepEqual(await filenames(organizer), chosenNames, 'Move controls must change actual playback order');
+    const naturalIds = [primaryIds[0], secondaryId, primaryIds[1], primaryIds[2]];
+    assert.deepEqual(await cardIds(organizer), naturalIds, 'Reset must restore natural filename order with stable ties');
+    for (const index of [3, 2, 1]) {
+      await organizer.locator('.image-card').nth(index).getByRole('button', { name: /earlier/i }).click();
+    }
+    const chosenIds = [primaryIds[2], ...naturalIds.slice(0, 3)];
+    assert.deepEqual(await cardIds(organizer), chosenIds, 'Move buttons must change actual playback order');
     await organizer.locator('#duration').fill('0');
-    assert.equal(await organizer.locator('#launch').isDisabled(), true, 'An invalid duration must prevent launch');
+    assert.equal(await organizer.locator('#launch').isDisabled(), true, 'Invalid duration must prevent launch');
     await organizer.locator('#duration').fill('1.25');
     await organizer.locator('#duration').blur();
     await organizer.locator('#loop').uncheck();
+    await eventually(() => organizer.locator('#save-status').textContent(), (status) => /saved/i.test(status), 'Import and organizer preferences must finish saving');
     await organizer.screenshot({ path: path.join(artifactDirectory, 'organizer-smoke.png') });
 
     const player = await openPlayer(application, organizer);
     await player.keyboard.press('Space');
     await eventually(() => playerState(player), (state) => state.paused, 'Space must pause playback');
     const playback = await player.evaluate(() => window.slideshow.getPlayback());
-    assert.deepEqual(playback.images.map((image) => image.name), chosenNames);
+    assert.deepEqual(playback.images.map((image) => image.id), chosenIds);
     assert.equal(playback.durationSeconds, 1.25);
     assert.equal(playback.loop, false);
     await eventually(
       () => application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((window) => window.webContents.getURL().endsWith('/player.html') && window.isVisible() && window.isFullScreen())),
       Boolean,
-      'Playback must use a native fullscreen Electron window',
+      'Playback must use a visible native fullscreen window',
     );
     assert.equal(await player.locator('#slide-image').getAttribute('src'), playback.images[0].src);
     const playerLayout = await assertPlayerFitsViewport(player);
@@ -252,75 +326,101 @@ async function main() {
     await eventually(() => playerState(player), (state) => !state.paused, 'Space must resume playback');
     await waitForIndex(player, 1);
     const firstInterval = Date.now() - resumedAt;
-    assert.ok(firstInterval >= 950 && firstInterval < 3500, `The configured 1.25-second interval must control advancement (observed ${firstInterval} ms)`);
+    assert.ok(firstInterval >= 950 && firstInterval < 3500, 'Configured 1.25-second interval must control advancement; observed ' + firstInterval + ' ms');
     await waitForIndex(player, 2);
-    await eventually(() => playerState(player), (state) => state.ended && state.paused && state.index === 2, 'Non-looping playback must stop on its final image');
+    await waitForIndex(player, 3);
+    await eventually(() => playerState(player), (state) => state.ended && state.paused && state.index === 3, 'Non-looping playback must stop on its final image');
     await escapePlayer(player, application);
-    assert.equal(organizer.isClosed(), false);
 
     await organizer.locator('#loop').check();
     const loopingPlayer = await openPlayer(application, organizer);
     await loopingPlayer.keyboard.press('Space');
     await eventually(() => playerState(loopingPlayer), (state) => state.paused, 'Loop test must pause first');
-    await loopingPlayer.keyboard.press('ArrowRight');
-    await loopingPlayer.keyboard.press('ArrowRight');
-    await waitForIndex(loopingPlayer, 2);
+    for (let index = 0; index < 3; index++) await loopingPlayer.keyboard.press('ArrowRight');
+    await waitForIndex(loopingPlayer, 3);
     await loopingPlayer.keyboard.press('Space');
     await waitForIndex(loopingPlayer, 0);
-    assert.equal((await playerState(loopingPlayer)).ended, false, 'Looping playback must continue after the last image');
+    assert.equal((await playerState(loopingPlayer)).ended, false);
     await escapePlayer(loopingPlayer, application);
 
     await application.close();
     application = undefined;
     ({ application, organizer } = await launchApplication(userDataDirectory));
-    await eventually(() => filenames(organizer), (names) => names.length === 3, 'Saved folder must restore on restart');
-    assert.deepEqual(await filenames(organizer), chosenNames, 'Saved image order must survive restart');
+    await waitForIds(organizer, chosenIds, 'Imported originals and saved order must survive restart');
     assert.equal(await organizer.locator('#duration').inputValue(), '1.25');
     assert.equal(await organizer.locator('#loop').isChecked(), true);
 
-    // Close immediately after edits, before the 350 ms debounced save can run.
+    // Close before the debounced save runs; removals, moves, and duration must flush.
+    const excludedId = chosenIds[1];
     await organizer.locator('.image-card').nth(1).getByRole('button', { name: /^Remove / }).click();
-    assert.deepEqual(await filenames(organizer), [chosenNames[0], chosenNames[2]]);
-    await organizer.locator('.image-card').nth(1).getByRole('button', { name: /earlier/i }).click();
+    await organizer.locator('.image-card').nth(2).getByRole('button', { name: /earlier/i }).click();
+    const survivingIds = [chosenIds[0], chosenIds[3], chosenIds[2]];
+    assert.deepEqual(await cardIds(organizer), survivingIds);
     await organizer.locator('#duration').fill('2.5');
     await closeOrganizerNormally(application, organizer);
     application = undefined;
     ({ application, organizer } = await launchApplication(userDataDirectory));
-    const survivingNames = [chosenNames[2], chosenNames[0]];
-    await eventually(() => filenames(organizer), (names) => names.length === 2, 'Excluded images must remain excluded after restart');
-    assert.deepEqual(await filenames(organizer), survivingNames, 'Immediate normal close must flush the latest image order');
-    assert.equal(await organizer.locator('#duration').inputValue(), '2.5', 'Immediate normal close must flush the latest duration');
-    assert.equal((await fs.readdir(fixtureDirectory)).includes(chosenNames[1]), true, 'Exclusion must keep the source image');
-    await organizer.locator('#reload-folder').click();
-    await eventually(() => filenames(organizer), (names) => names.length === 3, 'Reload must restore excluded images');
-    assert.deepEqual(await filenames(organizer), [...survivingNames, chosenNames[1]], 'Reload must preserve the current order and append restored images');
-    await organizer.locator('#reset-order').click();
-    assert.deepEqual(await filenames(organizer), expectedNames);
+    await waitForIds(organizer, survivingIds, 'Excluded images must stay excluded and immediate-close order must persist');
+    assert.equal(await organizer.locator('#duration').inputValue(), '2.5');
+    await fs.access(primaryPaths[0]);
+    await dropFiles(organizer, [primaryPaths[0]]);
+    await waitForIds(organizer, [...survivingIds, excludedId], 'Re-dropping an excluded original must append it to the selection');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-added-count'), '1');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-skipped-count'), '0');
 
-    // A moved file must produce a helpful playback error and allow navigation.
-    const temporarilyMissing = path.join(fixtureDirectory, expectedNames[0]);
-    await fs.rename(temporarilyMissing, `${temporarilyMissing}.moved`);
+    for (let count = 0; count < 4; count++) {
+      await organizer.locator('.image-card').first().getByRole('button', { name: /^Remove / }).click();
+    }
+    assert.deepEqual(await cardIds(organizer), []);
+    assert.equal(await organizer.locator('#launch').isDisabled(), true);
+    assert.equal(await organizer.locator('#drop-zone').evaluate((zone) => zone.classList.contains('is-empty')), true);
+    await organizer.locator('#reset-order').click();
+    assert.deepEqual(await cardIds(organizer), naturalIds, 'Reset must restore the full imported collection after all images are excluded');
+
+    // Moved originals must report a readable error and permit navigating onwards.
+    const temporarilyMissing = primaryPaths[0];
+    await fs.rename(temporarilyMissing, temporarilyMissing + '.moved');
     await application.evaluate(({ session }) => session.defaultSession.clearCache());
     const missingPlayer = await openPlayer(application, organizer, { awaitImage: false });
     await missingPlayer.keyboard.press('Space');
     await eventually(
       () => missingPlayer.locator('#slide-message').textContent(),
-      (message) => message.includes(`Could not open ${expectedNames[0]}`),
-      'A missing image must show a readable error',
+      (message) => message.includes('Could not open ' + expectedNames[0]),
+      'A missing original must show a readable playback error',
     );
     await missingPlayer.keyboard.press('ArrowRight');
     await waitForIndex(missingPlayer, 1);
-    assert.equal(await missingPlayer.locator('#slide-image').evaluate((image) => !image.hidden && image.complete && image.naturalWidth > 0), true, 'A readable image must still display after a missing image');
+    assert.equal(await missingPlayer.locator('#slide-image').evaluate((image) => !image.hidden && image.complete && image.naturalWidth === 320), true);
     await escapePlayer(missingPlayer, application);
-    await fs.rename(`${temporarilyMissing}.moved`, temporarilyMissing);
+    await fs.rename(temporarilyMissing + '.moved', temporarilyMissing);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    await assertNoThumbnails(userDataDirectory);
 
-    await chooseFolder(application, organizer, emptyDirectory);
-    await organizer.locator('#no-images-state').waitFor({ state: 'visible' });
-    assert.deepEqual(await filenames(organizer), [], 'An unsupported-only folder must produce an empty collection');
-    assert.equal(await organizer.locator('#launch').isDisabled(), true, 'An empty collection must not launch');
-    assert.equal(await organizer.locator('#folder-name').textContent(), path.basename(emptyDirectory));
-    console.log('Electron smoke passed: scan/cancel/empty folders, safe media loading, natural order, drag/buttons/reset, duration validation/timing, fullscreen, pause/navigation, loop/end/Escape, missing-image recovery, exclusion/reload, and immediate-close persistence.');
-    console.log(`Visual checkpoints: ${artifactDirectory}`);
+    // Existing folder sessions migrate once without reintroducing excluded files.
+    await fs.mkdir(legacyUserDataDirectory);
+    const legacyCanonical = await fs.realpath(legacyDirectory);
+    const legacyPaths = expectedNames.map((name) => path.join(legacyCanonical, name));
+    const legacyIds = legacyPaths.map(imageId);
+    await fs.writeFile(path.join(legacyUserDataDirectory, 'slideshow-session.json'), JSON.stringify({
+      version: 1, folderPath: legacyCanonical, imageIds: legacyIds,
+      orderedIds: [legacyIds[2], legacyIds[1]], durationSeconds: 3.5, loop: false,
+    }));
+    ({ application, organizer } = await launchApplication(legacyUserDataDirectory));
+    await waitForIds(organizer, [legacyIds[2], legacyIds[1]], 'Version 1 folder session migration must preserve order and exclusions');
+    assert.equal(await organizer.locator('#duration').inputValue(), '3.5');
+    assert.equal(await organizer.locator('#loop').isChecked(), false);
+    const migrated = JSON.parse(await fs.readFile(path.join(legacyUserDataDirectory, 'slideshow-session.json'), 'utf8'));
+    assert.equal(migrated.version, 2);
+    assert.deepEqual(migrated.filePaths, legacyPaths);
+    assert.deepEqual(migrated.orderedIds, [legacyIds[2], legacyIds[1]]);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    await assertNoThumbnails(legacyUserDataDirectory);
+    assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
+
+    console.log('Electron smoke passed: native file input/external drops, multi-folder originals, dedup/skips, drag/buttons/reset, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop/immediate-close persistence, migration, and no original/thumbnail writes.');
+    console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {
       await organizer.screenshot({ path: path.join(artifactDirectory, 'organizer-smoke-failure.png') }).catch(() => {});
@@ -328,18 +428,16 @@ async function main() {
     if (application) {
       for (const [index, window] of application.windows().entries()) {
         if (window !== organizer && !window.isClosed()) {
-          await window.screenshot({ path: path.join(artifactDirectory, `player-smoke-failure-${index}.png`) }).catch(() => {});
+          await window.screenshot({ path: path.join(artifactDirectory, 'player-smoke-failure-' + index + '.png') }).catch(() => {});
         }
       }
     }
     throw error;
   } finally {
     if (application) await application.close().catch(() => {});
-    // Restrict recursive cleanup to the disposable directory created by this test.
-    const resolvedTemporaryDirectory = path.resolve(temporaryDirectory);
-    assert.ok(resolvedTemporaryDirectory.startsWith(path.resolve(os.tmpdir()) + path.sep));
-    assert.ok(path.basename(resolvedTemporaryDirectory).startsWith('stillframe-smoke-'));
-    await fs.rm(temporaryDirectory, { recursive: true, force: true });
+    const resolved = path.resolve(temporaryDirectory);
+    assert.ok(resolved.startsWith(path.resolve(os.tmpdir()) + path.sep) && path.basename(resolved).startsWith('stillframe-smoke-'));
+    await fs.rm(resolved, { recursive: true, force: true });
   }
 }
 

@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { normalizeStoredSettings, scanImageFolder, validatePlaybackOptions } = require('./library.cjs');
+const { addImageFiles, createSession, emptyLibrary, restoreImageFiles, scanImageFolder, validatePlaybackOptions } = require('./library.cjs');
 
 // Integration runs can keep their temporary preferences separate from the desktop app.
 if (!app.isPackaged && process.env.STILLFRAME_USER_DATA) {
@@ -47,23 +47,18 @@ function sessionFile() {
 async function readSession() {
   try {
     const saved = JSON.parse(await fs.readFile(sessionFile(), 'utf8'));
-    if (!saved || typeof saved !== 'object' || typeof saved.folderPath !== 'string') return null;
-    return saved;
+    if (!saved || typeof saved !== 'object') return null;
+    if (saved.version === 2 && Array.isArray(saved.filePaths)) return saved;
+    if ((saved.version === 1 || saved.version === undefined) && typeof saved.folderPath === 'string') return saved;
+    return null;
   } catch {
     return null;
   }
 }
 
-async function persistLibrary(library) {
-  if (!library) throw new Error('Choose an image folder first.');
-  const saved = {
-    version: 1,
-    folderPath: library.folderPath,
-    orderedIds: library.orderedIds,
-    imageIds: library.images.map((image) => image.id),
-    durationSeconds: library.durationSeconds,
-    loop: library.loop,
-  };
+async function persistLibrary(library, imagePaths = activeImagePaths) {
+  if (!library) throw new Error('Add image files first.');
+  const saved = createSession(library, imagePaths);
   const filename = sessionFile();
   const temporaryFile = `${filename}.${process.pid}.tmp`;
   await fs.mkdir(path.dirname(filename), { recursive: true });
@@ -187,26 +182,14 @@ async function createPlayerWindow(options) {
 }
 
 function registerIpc() {
-  ipcMain.handle('slideshow:choose-folder', (event) => {
+  ipcMain.handle('slideshow:add-images', (event, filePaths) => {
     authorize(event, organizerWindow, organizerUrl);
     return enqueueMutation(async () => {
-      const result = await dialog.showOpenDialog(organizerWindow, {
-        title: 'Choose your image folder',
-        properties: ['openDirectory'],
-        defaultPath: activeLibrary?.folderPath || app.getPath('pictures'),
-      });
-      if (result.canceled || result.filePaths.length === 0) return null;
-      const stored = activeLibrary ? {
-        ...activeLibrary,
-        imageIds: activeLibrary.images.map((image) => image.id),
-      } : await readSession();
-      const chosenPath = await fs.realpath(result.filePaths[0]);
-      const sameFolder = stored?.folderPath && path.resolve(stored.folderPath).toLowerCase() === chosenPath.toLowerCase();
-      const saved = sameFolder ? stored : normalizeStoredSettings(stored || {});
-      const scanned = await scanImageFolder(chosenPath, saved);
-      await persistLibrary(scanned.library);
-      activeLibrary = scanned.library;
-      activeImagePaths = scanned.imagePaths;
+      const current = activeLibrary || emptyLibrary(await readSession());
+      const imported = await addImageFiles(filePaths, current, activeImagePaths);
+      await persistLibrary(imported.library, imported.imagePaths);
+      activeLibrary = imported.library;
+      activeImagePaths = imported.imagePaths;
       return activeLibrary;
     });
   });
@@ -216,22 +199,25 @@ function registerIpc() {
     return enqueueMutation(async () => {
       const saved = await readSession();
       if (!saved) return null;
+      let restored;
       try {
-        const scanned = await scanImageFolder(saved.folderPath, saved);
-        activeLibrary = scanned.library;
-        activeImagePaths = scanned.imagePaths;
-        return activeLibrary;
+        restored = saved.version === 2
+          ? await restoreImageFiles(saved) : await scanImageFolder(saved.folderPath, saved);
       } catch {
-        // A removable drive or deleted folder should never prevent opening the app.
+        // An unavailable legacy folder should never prevent opening the app.
         return null;
       }
+      if (saved.version !== 2) await persistLibrary(restored.library, restored.imagePaths);
+      activeLibrary = restored.library;
+      activeImagePaths = restored.imagePaths;
+      return activeLibrary;
     });
   });
 
   ipcMain.handle('slideshow:save-session', (event, options) => {
     authorize(event, organizerWindow, organizerUrl);
     return enqueueMutation(async () => {
-      if (!activeLibrary) throw new Error('Choose an image folder first.');
+      if (!activeLibrary) throw new Error('Add image files first.');
       const validated = validatePlaybackOptions(options, activeLibrary.images, { allowEmpty: true });
       const candidate = { ...activeLibrary, ...validated };
       await persistLibrary(candidate);
@@ -243,7 +229,7 @@ function registerIpc() {
   ipcMain.handle('slideshow:launch', (event, options) => {
     authorize(event, organizerWindow, organizerUrl);
     return enqueueMutation(async () => {
-      if (!activeLibrary) throw new Error('Choose an image folder first.');
+      if (!activeLibrary) throw new Error('Add image files first.');
       const validated = validatePlaybackOptions(options, activeLibrary.images);
       const candidate = { ...activeLibrary, ...validated };
       await persistLibrary(candidate);
@@ -280,7 +266,10 @@ async function serveImage(request) {
     if (canonicalPath !== registeredPath || !(await fs.stat(canonicalPath)).isFile()) {
       return new Response('Image is no longer available.', { status: 404 });
     }
-    return net.fetch(pathToFileURL(canonicalPath).toString(), { method: request.method });
+    const original = await net.fetch(pathToFileURL(canonicalPath).toString(), { method: request.method, cache: 'no-store' });
+    const headers = new Headers(original.headers);
+    headers.set('Cache-Control', 'no-store');
+    return new Response(original.body, { status: original.status, statusText: original.statusText, headers });
   } catch {
     return new Response('Image is no longer available.', { status: 404 });
   }

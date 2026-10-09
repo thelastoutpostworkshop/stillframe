@@ -109,7 +109,7 @@
       message.textContent = `Could not open ${images[index].name}.\nThe file may have moved or may not be a readable image.`;
       if (failed.size === images.length) {
         playing = false;
-        message.textContent = 'None of these images could be opened.\nPress Escape to choose another folder.';
+        message.textContent = 'None of these images could be opened.\nPress Escape to add other images.';
       }
       remaining = Math.min(duration, 1500);
       updateControls();

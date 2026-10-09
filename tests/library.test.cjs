@@ -9,6 +9,10 @@ const {
   isSupportedImage,
   compareImageNames,
   createImageId,
+  emptyLibrary,
+  addImageFiles,
+  restoreImageFiles,
+  createSession,
   normalizeStoredSettings,
   reconcileOrder,
   validatePlaybackOptions,
@@ -16,6 +20,38 @@ const {
 } = require('../src/library.cjs');
 
 const images = ['a', 'b', 'c'].map((id) => ({ id, name: `${id}.png` }));
+
+async function temporarySource(t) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'stillframe-library-'));
+  t.after(async () => {
+    const relativeDirectory = path.relative(path.resolve(os.tmpdir()), path.resolve(directory));
+    assert.equal(relativeDirectory.startsWith('stillframe-library-'), true);
+    assert.equal(relativeDirectory.includes(path.sep), false);
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  return directory;
+}
+
+async function sourceSnapshot(directory) {
+  const snapshot = [];
+  async function visit(current) {
+    const entries = await fs.readdir(current, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) await visit(fullPath);
+      else if (entry.isFile()) {
+        snapshot.push({
+          name: path.relative(directory, fullPath),
+          contents: (await fs.readFile(fullPath)).toString('base64'),
+          modified: (await fs.stat(fullPath)).mtimeMs,
+        });
+      }
+    }
+  }
+  await visit(directory);
+  return snapshot;
+}
 
 test('filenames sort naturally and supported formats ignore extension case', () => {
   assert.deepEqual(['photo10.jpg', 'photo2.JPG', 'Photo1.png'].sort(compareImageNames),
@@ -68,13 +104,7 @@ test('playback validates settings and copies the requested image order', () => {
 });
 
 test('folder scan includes only supported regular files at the top level', async (t) => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'stillframe-library-'));
-  t.after(async () => {
-    const relativeDirectory = path.relative(path.resolve(os.tmpdir()), path.resolve(directory));
-    assert.equal(relativeDirectory.startsWith('stillframe-library-'), true);
-    assert.equal(relativeDirectory.includes(path.sep), false);
-    await fs.rm(directory, { recursive: true, force: true });
-  });
+  const directory = await temporarySource(t);
   await Promise.all([
     fs.writeFile(path.join(directory, 'photo10.JPG'), 'test'),
     fs.writeFile(path.join(directory, 'Photo2.png'), 'test'),
@@ -85,10 +115,10 @@ test('folder scan includes only supported regular files at the top level', async
   const first = await scanImageFolder(directory);
   assert.deepEqual(first.library.images.map((image) => image.name), ['Photo2.png', 'photo10.JPG']);
   assert.equal(first.imagePaths.size, 2);
-  assert.equal(first.library.folderPath, await fs.realpath(directory));
+  const canonicalFolder = await fs.realpath(directory);
   for (const image of first.library.images) {
     assert.equal(image.src, `slideshow-media://image/${image.id}`);
-    assert.equal(first.imagePaths.get(image.id), path.join(first.library.folderPath, image.name));
+    assert.equal(first.imagePaths.get(image.id), path.join(canonicalFolder, image.name));
   }
   const stored = {
     orderedIds: first.library.orderedIds.slice().reverse(),
@@ -102,4 +132,124 @@ test('folder scan includes only supported regular files at the top level', async
   assert.equal(rescanned.library.orderedIds[2], rescanned.library.images.find((image) => image.name === 'photo3.avif').id);
   assert.equal(rescanned.library.durationSeconds, 12);
   assert.equal(rescanned.library.loop, false);
+});
+
+test('individual files import in drop order, deduplicate by canonical path, and retain identical names from different folders', async (t) => {
+  const directory = await temporarySource(t);
+  const firstFolder = path.join(directory, 'Images #100% étude');
+  const secondFolder = path.join(directory, 'second');
+  await Promise.all([fs.mkdir(firstFolder), fs.mkdir(secondFolder)]);
+  const first = path.join(firstFolder, 'same.png');
+  const second = path.join(secondFolder, 'same.png');
+  const third = path.join(firstFolder, 'image 10.JPG');
+  const unsupported = path.join(firstFolder, 'notes.txt');
+  const namedDirectory = path.join(firstFolder, 'directory.png');
+  await Promise.all([
+    fs.writeFile(first, 'first original'), fs.writeFile(second, 'second original'),
+    fs.writeFile(third, 'third original'), fs.writeFile(unsupported, 'notes'), fs.mkdir(namedDirectory),
+  ]);
+  const before = await sourceSnapshot(directory);
+  const imported = await addImageFiles([second, third, first, second, unsupported, namedDirectory, path.join(directory, 'missing.png')]);
+  assert.deepEqual(imported.library.images.map((image) => image.name), ['same.png', 'image 10.JPG', 'same.png']);
+  assert.deepEqual([...imported.imagePaths.values()], await Promise.all([second, third, first].map((filePath) => fs.realpath(filePath))));
+  assert.deepEqual(imported.library.orderedIds, imported.library.images.map((image) => image.id));
+  assert.notEqual(imported.library.images[0].id, imported.library.images[2].id);
+  assert.equal(imported.library.addedCount, 3);
+  assert.equal(imported.library.skippedCount, 4);
+  assert.deepEqual(await sourceSnapshot(directory), before, 'Import must leave source contents, modification times, and file inventory untouched');
+  for (const image of imported.library.images) assert.equal(image.src, `slideshow-media://image/${image.id}`);
+});
+
+test('dropping excluded images adds them back after the selected order without mutating the prior library', async (t) => {
+  const directory = await temporarySource(t);
+  const files = ['a.png', 'b.png', 'c.png', 'd.png'].map((name) => path.join(directory, name));
+  await Promise.all(files.map((filePath) => fs.writeFile(filePath, 'original')));
+  const first = await addImageFiles(files.slice(0, 3));
+  first.library.orderedIds = [first.library.images[2].id, first.library.images[0].id];
+  first.library.durationSeconds = 3.5;
+  first.library.loop = false;
+  const originalLibrary = structuredClone(first.library);
+  const originalPaths = [...first.imagePaths];
+  const imported = await addImageFiles([files[1], files[0], files[3], files[1]], first.library, first.imagePaths);
+  assert.deepEqual(imported.library.orderedIds, [first.library.images[2].id, first.library.images[0].id,
+    first.library.images[1].id, imported.library.images[3].id]);
+  assert.equal(imported.library.addedCount, 2);
+  assert.equal(imported.library.skippedCount, 2);
+  assert.equal(imported.library.durationSeconds, 3.5);
+  assert.equal(imported.library.loop, false);
+  assert.deepEqual(first.library, originalLibrary);
+  assert.deepEqual([...first.imagePaths], originalPaths);
+});
+
+test('invalid initial imports return an empty library and preserve existing preferences', async (t) => {
+  const directory = await temporarySource(t);
+  const invalid = ['', null, directory, 'relative.png', path.join(directory, 'missing.png')];
+  const imported = await addImageFiles(invalid, emptyLibrary({ durationSeconds: 2.5, loop: false }));
+  assert.deepEqual(imported.library, {
+    images: [], orderedIds: [], durationSeconds: 2.5, loop: false, addedCount: 0, skippedCount: invalid.length,
+  });
+  assert.equal(imported.imagePaths.size, 0);
+  assert.deepEqual((await addImageFiles([])).library, emptyLibrary());
+  await assert.rejects(addImageFiles('not-a-list'), /list/);
+});
+
+test('version 2 session stores original inventory paths independently of selected playback order', async (t) => {
+  const directory = await temporarySource(t);
+  const files = ['c.png', 'a.png', 'b.png'].map((name) => path.join(directory, name));
+  await Promise.all(files.map((filePath) => fs.writeFile(filePath, 'original')));
+  const imported = await addImageFiles(files);
+  imported.library.orderedIds = [imported.library.images[2].id, imported.library.images[0].id];
+  imported.library.durationSeconds = 17;
+  imported.library.loop = false;
+  const saved = createSession(imported.library, imported.imagePaths);
+  assert.deepEqual(Object.keys(saved).sort(), ['durationSeconds', 'filePaths', 'loop', 'orderedIds', 'version']);
+  assert.equal(saved.version, 2);
+  assert.deepEqual(saved.filePaths, await Promise.all(files.map((filePath) => fs.realpath(filePath))));
+  assert.deepEqual(saved.orderedIds, imported.library.orderedIds);
+  assert.notEqual(saved.orderedIds, imported.library.orderedIds);
+  const restored = await restoreImageFiles(saved);
+  assert.deepEqual(restored.library.images.map((image) => image.id), imported.library.images.map((image) => image.id));
+  assert.deepEqual(restored.library.orderedIds, saved.orderedIds);
+  assert.equal(restored.library.durationSeconds, 17);
+  assert.equal(restored.library.loop, false);
+});
+
+test('restoration drops missing paths, preserves exclusions, and never scans nearby new images', async (t) => {
+  const directory = await temporarySource(t);
+  const files = ['a.png', 'b.png', 'c.png'].map((name) => path.join(directory, name));
+  await Promise.all(files.map((filePath) => fs.writeFile(filePath, 'original')));
+  const imported = await addImageFiles(files);
+  imported.library.orderedIds = [imported.library.images[2].id, imported.library.images[0].id];
+  const saved = createSession(imported.library, imported.imagePaths);
+  await fs.unlink(files[0]);
+  await fs.writeFile(path.join(directory, 'new.png'), 'new image');
+  saved.filePaths.push(files[1], path.join(directory, 'missing.png'));
+  const restored = await restoreImageFiles(saved);
+  assert.deepEqual(restored.library.images.map((image) => image.name), ['b.png', 'c.png']);
+  assert.deepEqual(restored.library.orderedIds, [imported.library.images[2].id]);
+  assert.equal(restored.imagePaths.size, 2);
+  assert.deepEqual(createSession(restored.library, restored.imagePaths).filePaths, saved.filePaths.slice(1, 3));
+});
+
+test('legacy folder migration preserves IDs, order and exclusions before becoming individual file paths', async (t) => {
+  const directory = await temporarySource(t);
+  const files = ['image10.png', 'image2.png'].map((name) => path.join(directory, name));
+  await Promise.all(files.map((filePath) => fs.writeFile(filePath, 'original')));
+  const initial = await scanImageFolder(directory);
+  const legacy = {
+    version: 1, folderPath: directory, orderedIds: [initial.library.images[1].id],
+    imageIds: initial.library.images.map((image) => image.id), durationSeconds: 9, loop: false,
+  };
+  await fs.writeFile(path.join(directory, 'image3.png'), 'new before migration');
+  const migrated = await scanImageFolder(legacy.folderPath, legacy);
+  assert.deepEqual(migrated.library.orderedIds, [legacy.orderedIds[0], migrated.library.images[1].id]);
+  const saved = createSession(migrated.library, migrated.imagePaths);
+  assert.equal(saved.version, 2);
+  assert.equal(Object.hasOwn(saved, 'folderPath'), false);
+  await fs.writeFile(path.join(directory, 'image4.png'), 'new after migration');
+  const restored = await restoreImageFiles(saved);
+  assert.deepEqual(restored.library.orderedIds, migrated.library.orderedIds);
+  assert.deepEqual(restored.library.images, migrated.library.images);
+  assert.equal(restored.library.durationSeconds, 9);
+  assert.equal(restored.library.loop, false);
 });

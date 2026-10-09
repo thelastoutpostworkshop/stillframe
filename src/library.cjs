@@ -22,6 +22,95 @@ function createImageId(filePath, platform = process.platform) {
   return crypto.createHash('sha256').update(stablePath).digest('hex');
 }
 
+function imageRecord(filePath) {
+  const id = createImageId(filePath);
+  return { id, name: path.basename(filePath), src: `slideshow-media://image/${id}` };
+}
+
+function emptyLibrary(settings = {}) {
+  return { images: [], orderedIds: [], ...normalizeStoredSettings(settings), addedCount: 0, skippedCount: 0 };
+}
+
+async function resolveImagePaths(filePaths) {
+  if (!Array.isArray(filePaths)) throw new Error('The image files must be a list.');
+  return Promise.all(filePaths.map(async (filePath) => {
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || !isSupportedImage(filePath)) return null;
+    try {
+      const canonicalPath = await fs.realpath(filePath);
+      if (!isSupportedImage(canonicalPath) || !(await fs.stat(canonicalPath)).isFile()) return null;
+      return { filePath: canonicalPath, image: imageRecord(canonicalPath) };
+    } catch {
+      return null;
+    }
+  }));
+}
+
+/** Import original files in supplied order without copying or generating previews. */
+async function addImageFiles(filePaths, currentLibrary = null, currentImagePaths = new Map()) {
+  const current = currentLibrary || emptyLibrary();
+  const images = current.images.map((image) => ({ ...image }));
+  const orderedIds = [...current.orderedIds];
+  const imagePaths = new Map(currentImagePaths);
+  const positions = new Map(images.map((image, index) => [image.id, index]));
+  const selected = new Set(orderedIds);
+  let addedCount = 0;
+  let skippedCount = 0;
+  const resolved = await resolveImagePaths(filePaths);
+  for (const result of resolved) {
+    if (!result) { skippedCount += 1; continue; }
+    const { image, filePath } = result;
+    imagePaths.set(image.id, filePath);
+    if (positions.has(image.id)) images[positions.get(image.id)] = image;
+    else {
+      positions.set(image.id, images.length);
+      images.push(image);
+    }
+    if (selected.has(image.id)) { skippedCount += 1; continue; }
+    selected.add(image.id);
+    orderedIds.push(image.id);
+    addedCount += 1;
+  }
+  return {
+    library: { images, orderedIds, ...normalizeStoredSettings(current), addedCount, skippedCount },
+    imagePaths,
+  };
+}
+
+/** Restore only the saved individual paths; never discover other files nearby. */
+async function restoreImageFiles(saved) {
+  const resolved = await resolveImagePaths(saved.filePaths);
+  const images = [];
+  const imagePaths = new Map();
+  for (const result of resolved) {
+    if (!result || imagePaths.has(result.image.id)) continue;
+    images.push(result.image);
+    imagePaths.set(result.image.id, result.filePath);
+  }
+  return {
+    library: {
+      images,
+      orderedIds: reconcileOrder(images, saved.orderedIds, images.map((image) => image.id)),
+      ...normalizeStoredSettings(saved),
+      addedCount: 0,
+      skippedCount: 0,
+    },
+    imagePaths,
+  };
+}
+
+function createSession(library, imagePaths) {
+  return {
+    version: 2,
+    filePaths: library.images.map((image) => {
+      const filePath = imagePaths.get(image.id);
+      if (!filePath) throw new Error('An image is missing its original file path.');
+      return filePath;
+    }),
+    orderedIds: [...library.orderedIds],
+    ...normalizeStoredSettings(library),
+  };
+}
+
 function normalizeStoredSettings(settings = {}) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) settings = {};
   return {
@@ -85,7 +174,7 @@ function validatePlaybackOptions(options, images, { allowEmpty = false } = {}) {
   const seen = new Set();
   for (const id of orderedIds) {
     if (typeof id !== 'string' || !knownIds.has(id)) {
-      throw new Error('The image order contains an unknown image. Choose the folder again.');
+      throw new Error('The image order contains an unknown image. Add the image files again.');
     }
     if (seen.has(id)) {
       throw new Error('Each image can appear only once in the slideshow.');
@@ -95,6 +184,7 @@ function validatePlaybackOptions(options, images, { allowEmpty = false } = {}) {
   return { orderedIds: [...orderedIds], durationSeconds, loop };
 }
 
+// Retained only to migrate an existing version 1 folder session once.
 async function scanImageFolder(folderPath, saved = {}) {
   const canonicalFolder = await fs.realpath(folderPath);
   if (!(await fs.stat(canonicalFolder)).isDirectory()) {
@@ -114,11 +204,11 @@ async function scanImageFolder(folderPath, saved = {}) {
   });
   return {
     library: {
-      folderPath: canonicalFolder,
-      folderName: path.basename(canonicalFolder) || canonicalFolder,
       images,
       orderedIds: reconcileOrder(images, saved.orderedIds, saved.imageIds),
       ...normalizeStoredSettings(saved),
+      addedCount: 0,
+      skippedCount: 0,
     },
     imagePaths,
   };
@@ -130,6 +220,10 @@ module.exports = {
   isSupportedImage,
   compareImageNames,
   createImageId,
+  emptyLibrary,
+  addImageFiles,
+  restoreImageFiles,
+  createSession,
   normalizeStoredSettings,
   reconcileOrder,
   validatePlaybackOptions,

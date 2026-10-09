@@ -1,19 +1,19 @@
 # Stillframe
 
-A Windows Electron app for arranging a folder of images and playing them fullscreen.
+A Windows Electron app for arranging images and playing them fullscreen.
 
 ## Run the app
 
 The Windows x64 build produces two files in `dist/`:
 
-- `Stillframe-1.0.0-x64-setup.exe`: installs the app and creates Start menu and desktop shortcuts.
-- `Stillframe-1.0.0-x64-portable.exe`: runs without installation.
+- `Stillframe-1.1.0-x64-setup.exe`: installs the app and creates Start menu and desktop shortcuts.
+- `Stillframe-1.1.0-x64-portable.exe`: runs without installation.
 
 The builds are unsigned.
 
 ## Use it
 
-1. Click **Choose image folder** and select a folder.
+1. Drag image files from Windows Explorer into the app. You can add images from multiple folders, or click **Add images** to select individual files.
 2. Drag image cards into the order you want, or use each card's left/right buttons.
 3. Set **Time per image** in seconds. Values from 1 to 3,600 are accepted, including decimals.
 4. Choose whether to **Repeat slideshow**.
@@ -23,9 +23,11 @@ During playback, **Space** pauses/resumes, **Left/Right** changes images, and **
 
 The app displays images in their original proportions against a black background. Playback opens on the display containing the organizer and keeps that display awake until you exit.
 
-Supported formats: JPG/JPEG, PNG, WebP, GIF, BMP, and AVIF. Only files directly inside the selected folder are included. Images initially sort by filename using natural numeric order (`image 2` before `image 10`).
+Supported formats: JPG/JPEG, PNG, WebP, GIF, BMP, and AVIF. New images are appended in the order received. Dropping a folder does not import its contents. Duplicate files are skipped; files with the same name in different folders are separate images.
 
-Your chosen folder, image order, exclusions, duration, and repeat setting are saved locally and restored on the next launch. The app never renames, moves, or deletes your original images. Removing a card excludes it from playback. **Reset order** restores all imported images in filename order. **Reload collection** rescans the folder, adds new images, and brings excluded images back while preserving the order of the remaining cards.
+Your image paths, chosen order, exclusions, duration, and repeat setting are saved locally and restored on the next launch. Existing saved folder collections are migrated automatically.
+
+Previews display the original image files scaled to fit the cards. The app does not generate, write, or store thumbnail image files, and never renames, moves, modifies, or deletes your original images. Only slideshow settings and references to the original files are saved. Removing a card excludes it from playback. Drop an excluded image again to add it back, or use **Reset order** to restore all imported images in natural filename order (`image 2` before `image 10`).
 
 ## Develop
 
@@ -60,4 +62,4 @@ npm run test:e2e
 Remove-Item Env:STILLFRAME_ELECTRON_EXECUTABLE
 ```
 
-The organizer and player run in isolated, sandboxed renderer processes with a narrow preload API. Image requests are restricted to files registered from the selected folder. Folder access and preferences are handled in the main process.
+The organizer and player run in isolated, sandboxed renderer processes with a narrow preload API. Dropped files are resolved through Electron's file API and validated in the main process. Image requests are restricted to registered original files.
