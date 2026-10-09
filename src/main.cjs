@@ -1,0 +1,317 @@
+'use strict';
+
+const { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, protocol, screen, session } = require('electron');
+const fs = require('node:fs/promises');
+const { mkdirSync } = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { normalizeStoredSettings, scanImageFolder, validatePlaybackOptions } = require('./library.cjs');
+
+// Integration runs can keep their temporary preferences separate from the desktop app.
+if (!app.isPackaged && process.env.STILLFRAME_USER_DATA) {
+  const isolatedDirectory = path.resolve(process.env.STILLFRAME_USER_DATA);
+  mkdirSync(isolatedDirectory, { recursive: true });
+  app.setPath('userData', isolatedDirectory);
+}
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'slideshow-media', privileges: { standard: true, secure: true, supportFetchAPI: true } },
+]);
+
+let organizerWindow = null;
+let playerWindow = null;
+let activeLibrary = null;
+let activeImagePaths = new Map();
+let playback = null;
+let playbackImagePaths = new Map();
+let mutationQueue = Promise.resolve();
+let pendingMutations = 0;
+let quitDrain = null;
+
+const organizerFile = path.join(__dirname, 'index.html');
+const playerFile = path.join(__dirname, 'player.html');
+const organizerUrl = pathToFileURL(organizerFile).toString();
+const playerUrl = pathToFileURL(playerFile).toString();
+
+function enqueueMutation(action) {
+  pendingMutations += 1;
+  const operation = mutationQueue.then(action);
+  mutationQueue = operation.catch(() => {}).finally(() => { pendingMutations -= 1; });
+  return operation;
+}
+
+function sessionFile() {
+  return path.join(app.getPath('userData'), 'slideshow-session.json');
+}
+
+async function readSession() {
+  try {
+    const saved = JSON.parse(await fs.readFile(sessionFile(), 'utf8'));
+    if (!saved || typeof saved !== 'object' || typeof saved.folderPath !== 'string') return null;
+    return saved;
+  } catch {
+    return null;
+  }
+}
+
+async function persistLibrary(library) {
+  if (!library) throw new Error('Choose an image folder first.');
+  const saved = {
+    version: 1,
+    folderPath: library.folderPath,
+    orderedIds: library.orderedIds,
+    imageIds: library.images.map((image) => image.id),
+    durationSeconds: library.durationSeconds,
+    loop: library.loop,
+  };
+  const filename = sessionFile();
+  const temporaryFile = `${filename}.${process.pid}.tmp`;
+  await fs.mkdir(path.dirname(filename), { recursive: true });
+  try {
+    await fs.writeFile(temporaryFile, JSON.stringify(saved, null, 2), 'utf8');
+    await fs.rename(temporaryFile, filename);
+  } catch (error) {
+    await fs.unlink(temporaryFile).catch(() => {});
+    throw new Error(`Could not save your slideshow settings: ${error.message}`);
+  }
+}
+
+function authorize(event, window, expectedUrl) {
+  if (!window || window.isDestroyed() || event.sender !== window.webContents
+    || !event.senderFrame || event.senderFrame !== window.webContents.mainFrame
+    || event.senderFrame.url.split('#')[0] !== expectedUrl) {
+    throw new Error('This request is not allowed from the current window.');
+  }
+}
+
+function secureWindow(window, expectedUrl) {
+  window.setMenu(null);
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', (event, destination) => {
+    if (destination.split('#')[0] !== expectedUrl) event.preventDefault();
+  });
+  window.webContents.on('will-attach-webview', (event) => event.preventDefault());
+}
+
+function webPreferences({ player = false } = {}) {
+  return {
+    preload: path.join(__dirname, 'preload.cjs'),
+    nodeIntegration: false,
+    contextIsolation: true,
+    sandbox: true,
+    webSecurity: true,
+    backgroundThrottling: !player,
+  };
+}
+
+async function createOrganizerWindow() {
+  const window = new BrowserWindow({
+    title: 'Stillframe',
+    icon: path.join(__dirname, '..', 'assets', 'icon.ico'),
+    width: 1280,
+    height: 860,
+    minWidth: 900,
+    minHeight: 640,
+    backgroundColor: '#101210',
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: webPreferences(),
+  });
+  organizerWindow = window;
+  secureWindow(window, organizerUrl);
+  window.once('ready-to-show', () => window.show());
+  window.on('closed', () => {
+    if (organizerWindow === window) organizerWindow = null;
+    if (playerWindow && !playerWindow.isDestroyed()) playerWindow.close();
+  });
+  await window.loadFile(organizerFile);
+}
+
+function closePlayer() {
+  if (playerWindow && !playerWindow.isDestroyed()) playerWindow.close();
+}
+
+async function createPlayerWindow(options) {
+  if (playerWindow && !playerWindow.isDestroyed()) playerWindow.destroy();
+  const imageById = new Map(activeLibrary.images.map((image) => [image.id, image]));
+  playback = {
+    images: options.orderedIds.map((id) => ({ ...imageById.get(id) })),
+    durationSeconds: options.durationSeconds,
+    loop: options.loop,
+  };
+  playbackImagePaths = new Map(options.orderedIds.map((id) => [id, activeImagePaths.get(id)]));
+  const display = organizerWindow && !organizerWindow.isDestroyed()
+    ? screen.getDisplayMatching(organizerWindow.getBounds()) : screen.getPrimaryDisplay();
+  const window = new BrowserWindow({
+    title: 'Stillframe — Slideshow',
+    icon: path.join(__dirname, '..', 'assets', 'icon.ico'),
+    ...display.bounds,
+    backgroundColor: '#080a09',
+    frame: false,
+    fullscreen: true,
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: webPreferences({ player: true }),
+  });
+  playerWindow = window;
+  const sleepBlocker = powerSaveBlocker.start('prevent-display-sleep');
+  secureWindow(window, playerUrl);
+  window.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'Escape') {
+      event.preventDefault();
+      window.close();
+    }
+  });
+  window.once('ready-to-show', () => {
+    if (!window.isDestroyed()) {
+      window.setFullScreen(true);
+      window.show();
+      window.focus();
+    }
+  });
+  window.on('closed', () => {
+    powerSaveBlocker.stop(sleepBlocker);
+    if (playerWindow === window) {
+      playerWindow = null;
+      playback = null;
+      playbackImagePaths = new Map();
+      if (organizerWindow && !organizerWindow.isDestroyed()) organizerWindow.focus();
+    }
+  });
+  try {
+    await window.loadFile(playerFile);
+  } catch (error) {
+    if (!window.isDestroyed()) window.destroy();
+    throw error;
+  }
+}
+
+function registerIpc() {
+  ipcMain.handle('slideshow:choose-folder', (event) => {
+    authorize(event, organizerWindow, organizerUrl);
+    return enqueueMutation(async () => {
+      const result = await dialog.showOpenDialog(organizerWindow, {
+        title: 'Choose your image folder',
+        properties: ['openDirectory'],
+        defaultPath: activeLibrary?.folderPath || app.getPath('pictures'),
+      });
+      if (result.canceled || result.filePaths.length === 0) return null;
+      const stored = activeLibrary ? {
+        ...activeLibrary,
+        imageIds: activeLibrary.images.map((image) => image.id),
+      } : await readSession();
+      const chosenPath = await fs.realpath(result.filePaths[0]);
+      const sameFolder = stored?.folderPath && path.resolve(stored.folderPath).toLowerCase() === chosenPath.toLowerCase();
+      const saved = sameFolder ? stored : normalizeStoredSettings(stored || {});
+      const scanned = await scanImageFolder(chosenPath, saved);
+      await persistLibrary(scanned.library);
+      activeLibrary = scanned.library;
+      activeImagePaths = scanned.imagePaths;
+      return activeLibrary;
+    });
+  });
+
+  ipcMain.handle('slideshow:restore-session', (event) => {
+    authorize(event, organizerWindow, organizerUrl);
+    return enqueueMutation(async () => {
+      const saved = await readSession();
+      if (!saved) return null;
+      try {
+        const scanned = await scanImageFolder(saved.folderPath, saved);
+        activeLibrary = scanned.library;
+        activeImagePaths = scanned.imagePaths;
+        return activeLibrary;
+      } catch {
+        // A removable drive or deleted folder should never prevent opening the app.
+        return null;
+      }
+    });
+  });
+
+  ipcMain.handle('slideshow:save-session', (event, options) => {
+    authorize(event, organizerWindow, organizerUrl);
+    return enqueueMutation(async () => {
+      if (!activeLibrary) throw new Error('Choose an image folder first.');
+      const validated = validatePlaybackOptions(options, activeLibrary.images, { allowEmpty: true });
+      const candidate = { ...activeLibrary, ...validated };
+      await persistLibrary(candidate);
+      activeLibrary = candidate;
+      return { ok: true };
+    });
+  });
+
+  ipcMain.handle('slideshow:launch', (event, options) => {
+    authorize(event, organizerWindow, organizerUrl);
+    return enqueueMutation(async () => {
+      if (!activeLibrary) throw new Error('Choose an image folder first.');
+      const validated = validatePlaybackOptions(options, activeLibrary.images);
+      const candidate = { ...activeLibrary, ...validated };
+      await persistLibrary(candidate);
+      activeLibrary = candidate;
+      await createPlayerWindow(validated);
+      return { ok: true };
+    });
+  });
+
+  ipcMain.handle('slideshow:get-playback', (event) => {
+    authorize(event, playerWindow, playerUrl);
+    if (!playback) throw new Error('No slideshow is running.');
+    return playback;
+  });
+
+  ipcMain.handle('slideshow:close-playback', (event) => {
+    authorize(event, playerWindow, playerUrl);
+    closePlayer();
+  });
+}
+
+async function serveImage(request) {
+  try {
+    const url = new URL(request.url);
+    if (!['GET', 'HEAD'].includes(request.method) || url.hostname !== 'image'
+      || url.port || url.username || url.password || url.search
+      || !/^\/[a-f0-9]{64}$/.test(url.pathname)) {
+      return new Response('Invalid image request.', { status: 400 });
+    }
+    const id = url.pathname.slice(1);
+    const registeredPath = activeImagePaths.get(id) || playbackImagePaths.get(id);
+    if (!registeredPath) return new Response('Image not found.', { status: 404 });
+    const canonicalPath = await fs.realpath(registeredPath);
+    if (canonicalPath !== registeredPath || !(await fs.stat(canonicalPath)).isFile()) {
+      return new Response('Image is no longer available.', { status: 404 });
+    }
+    return net.fetch(pathToFileURL(canonicalPath).toString(), { method: request.method });
+  } catch {
+    return new Response('Image is no longer available.', { status: 404 });
+  }
+}
+
+app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  protocol.handle('slideshow-media', serveImage);
+  registerIpc();
+  await createOrganizerWindow();
+  app.on('activate', () => {
+    if (!organizerWindow) createOrganizerWindow().catch((error) => dialog.showErrorBox('Stillframe', error.message));
+  });
+}).catch((error) => {
+  dialog.showErrorBox('Unable to open Stillframe', error.message);
+  app.quit();
+});
+
+app.on('before-quit', (event) => {
+  if (pendingMutations === 0) return;
+  event.preventDefault();
+  if (quitDrain) return;
+  quitDrain = (async () => {
+    while (pendingMutations > 0) await mutationQueue;
+    quitDrain = null;
+    app.quit();
+  })();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

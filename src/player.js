@@ -1,0 +1,187 @@
+'use strict';
+
+(() => {
+  const image = document.getElementById('slide-image');
+  const message = document.getElementById('slide-message');
+  const controls = document.getElementById('controls');
+  const counter = document.getElementById('slide-counter');
+  const name = document.getElementById('slide-name');
+  const previous = document.getElementById('previous');
+  const next = document.getElementById('next');
+  const toggle = document.getElementById('toggle-play');
+  const progress = document.getElementById('progress');
+  let images = [];
+  let duration = 5000;
+  let loop = true;
+  let index = 0;
+  let playing = true;
+  let ended = false;
+  let loading = true;
+  let timer;
+  let hideTimer;
+  let deadline = 0;
+  let remaining = duration;
+  let generation = 0;
+  let nextImage;
+  const failed = new Set();
+
+  function clearTimer() {
+    clearTimeout(timer);
+    timer = undefined;
+  }
+
+  function revealControls() {
+    clearTimeout(hideTimer);
+    controls.classList.remove('hidden');
+    document.body.classList.remove('controls-hidden');
+    if (playing && !ended && !controls.contains(document.activeElement)) {
+      hideTimer = setTimeout(() => {
+        controls.classList.add('hidden');
+        document.body.classList.add('controls-hidden');
+      }, 2800);
+    }
+  }
+
+  function updateControls() {
+    document.body.dataset.slideIndex = String(index);
+    document.body.dataset.playbackState = ended ? 'ended' : loading ? 'loading' : playing ? 'playing' : 'paused';
+    counter.textContent = images.length ? `${index + 1} / ${images.length}` : '—';
+    name.textContent = images[index]?.name || '';
+    toggle.textContent = playing ? 'Ⅱ' : '▶';
+    toggle.setAttribute('aria-label', ended ? 'Restart slideshow' : playing ? 'Pause slideshow' : 'Resume slideshow');
+    toggle.title = ended ? 'Restart slideshow (Space)' : playing ? 'Pause (Space)' : 'Resume (Space)';
+    previous.disabled = !images.length || (!loop && index === 0);
+    next.disabled = !images.length || (!loop && index === images.length - 1);
+    revealControls();
+  }
+
+  function schedule() {
+    clearTimer();
+    if (!playing || loading || ended || !images.length) return;
+    deadline = performance.now() + remaining;
+    timer = setTimeout(() => advance(1), remaining);
+  }
+
+  function finish() {
+    clearTimer();
+    playing = false;
+    ended = true;
+    remaining = 0;
+    message.textContent = 'Slideshow complete.\nPress Space to replay, or Escape to return.';
+    updateControls();
+  }
+
+  function preloadNext() {
+    const nextIndex = index + 1 < images.length ? index + 1 : loop ? 0 : -1;
+    if (nextIndex === -1) return;
+    nextImage = new Image();
+    nextImage.src = images[nextIndex].src;
+  }
+
+  function showSlide(newIndex) {
+    clearTimer();
+    const token = ++generation;
+    index = newIndex;
+    loading = true;
+    ended = false;
+    remaining = duration;
+    progress.style.width = '0%';
+    message.textContent = image.hasAttribute('src') ? '' : 'Loading image…';
+    updateControls();
+    const pending = new Image();
+    pending.onload = () => {
+      if (token !== generation) return;
+      failed.delete(images[index].id);
+      image.src = images[index].src;
+      image.alt = images[index].name;
+      image.hidden = false;
+      loading = false;
+      message.textContent = '';
+      updateControls();
+      schedule();
+      preloadNext();
+    };
+    pending.onerror = () => {
+      if (token !== generation) return;
+      failed.add(images[index].id);
+      image.hidden = true;
+      loading = false;
+      message.textContent = `Could not open ${images[index].name}.\nThe file may have moved or may not be a readable image.`;
+      if (failed.size === images.length) {
+        playing = false;
+        message.textContent = 'None of these images could be opened.\nPress Escape to choose another folder.';
+      }
+      remaining = Math.min(duration, 1500);
+      updateControls();
+      schedule();
+    };
+    pending.src = images[index].src;
+  }
+
+  function advance(direction) {
+    if (!images.length) return;
+    const target = index + direction;
+    if (target >= images.length && !loop) return finish();
+    if (target < 0 && !loop) return;
+    showSlide((target + images.length) % images.length);
+  }
+
+  function togglePlayback() {
+    if (!images.length) return;
+    if (ended) {
+      playing = true;
+      showSlide(0);
+      return;
+    }
+    if (playing) {
+      if (timer) remaining = Math.max(0, deadline - performance.now());
+      clearTimer();
+      playing = false;
+    } else {
+      playing = true;
+      schedule();
+    }
+    updateControls();
+  }
+
+  function updateProgress() {
+    const timeLeft = timer ? Math.max(0, deadline - performance.now()) : remaining;
+    if (!loading) progress.style.width = `${Math.min(100, Math.max(0, (1 - timeLeft / duration) * 100))}%`;
+    requestAnimationFrame(updateProgress);
+  }
+
+  previous.addEventListener('click', () => advance(-1));
+  next.addEventListener('click', () => advance(1));
+  toggle.addEventListener('click', togglePlayback);
+  document.getElementById('exit').addEventListener('click', () => window.slideshow.closePlayback());
+  document.addEventListener('keydown', (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Escape') window.slideshow.closePlayback();
+    else if (event.code === 'Space') { event.preventDefault(); togglePlayback(); }
+    else if (event.key === 'ArrowRight') { event.preventDefault(); advance(1); }
+    else if (event.key === 'ArrowLeft') { event.preventDefault(); advance(-1); }
+    revealControls();
+  });
+  document.addEventListener('mousemove', revealControls);
+  document.addEventListener('pointerdown', revealControls);
+  document.addEventListener('focusin', revealControls);
+  document.addEventListener('focusout', revealControls);
+
+  (async () => {
+    try {
+      const playback = await window.slideshow.getPlayback();
+      if (!playback?.images?.length) throw new Error('There are no images in this slideshow.');
+      images = playback.images;
+      duration = playback.durationSeconds * 1000;
+      loop = playback.loop;
+      showSlide(0);
+      updateProgress();
+    } catch (error) {
+      playing = false;
+      loading = false;
+      toggle.disabled = true;
+      message.textContent = `${error.message || 'Could not start the slideshow.'}\nPress Escape to return.`;
+      updateControls();
+    }
+  })();
+})();

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' slideshow-media:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Stillframe · Slideshow</title>
+  <link rel="stylesheet" href="player.css">
+  <script src="player.js" defer></script>
+</head>
+<body data-playback-state="loading" data-slide-index="0">
+  <main id="stage" aria-label="Fullscreen slideshow">
+    <img id="slide-image" alt="" draggable="false">
+    <div id="slide-message" role="status" aria-live="polite">Preparing your slideshow…</div>
+  </main>
+  <div id="controls" class="controls">
+    <div class="slide-details">
+      <span id="slide-counter">—</span>
+      <span id="slide-name"></span>
+    </div>
+    <div class="toolbar" aria-label="Slideshow controls">
+      <button id="previous" title="Previous image (Left arrow)" aria-label="Previous image">←</button>
+      <button id="toggle-play" title="Pause (Space)" aria-label="Pause slideshow">Ⅱ</button>
+      <button id="next" title="Next image (Right arrow)" aria-label="Next image">→</button>
+      <span class="toolbar-divider"></span>
+      <button id="exit" class="exit-button" title="Exit slideshow (Escape)">Exit <kbd>Esc</kbd></button>
+    </div>
+    <div class="keyboard-hint">← → navigate <span>·</span> Space to pause</div>
+    <div class="timeline" aria-hidden="true"><div id="progress"></div></div>
+  </div>
+</body>
+</html>
