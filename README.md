@@ -36,16 +36,21 @@ npm install
 npm start
 ```
 
+`npm start` opens the desktop window and keeps the terminal running until you close the app. Use Ctrl+C to stop it from the terminal.
+
 The install step downloads the Electron runtime. All application code is in `src/`; no web server or external service is required.
 
 ```powershell
 npm run check
 npm test
 npm run test:e2e
+npm run test:startup
 npm run build
 ```
 
 `npm run build` creates the Windows x64 installer and portable executable. `npm run build:dir` creates an unpacked app in `dist/win-unpacked/`. Electron integration tests use disposable image fixtures and isolated settings, then save visual checkpoints in `artifacts/`.
+
+`npm run test:startup` checks the actual development launcher and its native window visibility on Windows.
 
 To run the same integration checks against the packaged app:
 
