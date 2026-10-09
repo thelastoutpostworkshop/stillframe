@@ -4,12 +4,9 @@ A Windows Electron app for arranging images and playing them fullscreen.
 
 ## Run the app
 
-The Windows x64 build produces two files in `dist/`:
+Run `dist/Stillframe-1.1.2-x64-portable.exe` to open the app without installation.
 
-- `Stillframe-1.1.2-x64-setup.exe`: installs the app and creates Start menu and desktop shortcuts.
-- `Stillframe-1.1.2-x64-portable.exe`: runs without installation.
-
-The builds are unsigned.
+The Windows x64 portable build is unsigned.
 
 ## Use it
 
@@ -52,7 +49,7 @@ npm run test:startup
 npm run build
 ```
 
-`npm run build` creates the Windows x64 installer and portable executable. `npm run build:dir` creates an unpacked app in `dist/win-unpacked/`. Electron integration tests use disposable image fixtures and isolated settings, then save visual checkpoints in `artifacts/`.
+`npm run build` creates the Windows x64 portable executable only. `npm run build:dir` creates an unpacked app in `dist/win-unpacked/` for development. Electron integration tests use disposable image fixtures and isolated settings, then save visual checkpoints in `artifacts/`.
 
 `npm run test:startup` checks the actual development launcher and its native window visibility on Windows.
 

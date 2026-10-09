@@ -14,7 +14,7 @@
     "test:e2e": "node tests/e2e.cjs",
     "test:startup": "node tests/startup-smoke.cjs",
     "check": "node scripts/check.cjs",
-    "build": "electron-builder --win nsis portable --x64",
+    "build": "electron-builder --win portable --x64",
     "build:dir": "electron-builder --win --x64 --dir"
   },
   "devDependencies": {
@@ -37,17 +37,9 @@
     "electronDist": "node_modules/electron/dist",
     "win": {
       "target": [
-        "nsis",
         "portable"
       ],
-      "icon": "assets/icon.ico",
-      "artifactName": "${productName}-${version}-${arch}-setup.${ext}"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "icon": "assets/icon.ico"
     },
     "portable": {
       "artifactName": "${productName}-${version}-${arch}-portable.${ext}"
