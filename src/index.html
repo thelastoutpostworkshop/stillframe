@@ -28,7 +28,6 @@
           <span class="brand-mark" aria-hidden="true"><span></span><span></span></span>
           <span>stillframe<span class="brand-dot">.</span></span>
         </a>
-        <div class="sidebar-intro"><span class="eyebrow">MAKE ROOM FOR THE MOMENT</span><p>A little less scrolling.<br />A little more seeing.</p></div>
         <section class="sidebar-section">
           <div class="section-label"><span class="step-number">01</span><h2>Your collection</h2></div>
           <button id="add-images" class="button add-images-button" type="button"><svg class="icon"><use href="#icon-add" /></svg><span>Add images</span></button>
@@ -44,17 +43,14 @@
           <p id="duration-error" class="field-error" hidden>Enter a number from 1 to 3,600.</p>
           <label class="toggle-row" for="loop"><span><strong>Repeat slideshow</strong><span>Start again after the last image</span></span><span class="toggle"><input id="loop" type="checkbox" checked /><span class="toggle-track"></span></span></label>
         </section>
-        <div class="sidebar-bottom"><div class="local-badge"><span></span>Made for your moments</div><p>Arrange. Press play. Enjoy.</p></div>
       </aside>
       <main class="main-content">
-        <header class="topbar"><span class="workspace-label"><svg class="icon"><use href="#icon-image" /></svg>Your slideshow studio</span><span id="save-status" class="save-status" role="status"><span class="status-dot"></span>Ready when you are</span></header>
+        <header class="topbar"><span class="workspace-label"><svg class="icon"><use href="#icon-image" /></svg>Slideshow workspace</span><span id="save-status" class="save-status" role="status"><span class="status-dot"></span>Ready when you are</span></header>
         <div class="content-wrap">
-          <section class="page-heading"><div><span class="eyebrow">YOUR IMAGES, YOUR SEQUENCE</span><h1>Let the story unfold.</h1><p>Put your favorite images in order, then give them the whole screen.</p></div><div class="heading-decoration" aria-hidden="true"><span></span><span></span><span></span></div></section>
           <div id="alert" class="alert" role="alert" hidden><span id="alert-message"></span><button id="dismiss-alert" type="button" aria-label="Dismiss message"><svg class="icon"><use href="#icon-close" /></svg></button></div>
           <section class="collection" aria-labelledby="collection-title">
-            <div class="collection-toolbar"><div class="collection-title-group"><h2 id="collection-title">The lineup</h2><span id="image-count" class="count-badge">0 images</span></div><button id="reset-order" class="button subtle-button" type="button" title="Restore all imported images in filename order" disabled><svg class="icon"><use href="#icon-reset" /></svg>Reset order</button></div>
+            <div class="collection-toolbar"><div class="collection-title-group"><h1 id="collection-title">Images</h1><span id="image-count" class="count-badge">0 images</span></div><button id="reset-order" class="button subtle-button" type="button" title="Restore all imported images in filename order" disabled><svg class="icon"><use href="#icon-reset" /></svg>Reset order</button></div>
             <div id="drop-zone" class="drop-zone is-empty" aria-label="Drop image files here to add them">
-              <div class="empty-art" aria-hidden="true"><div class="art-frame art-frame-back"></div><div class="art-frame art-frame-front"><svg viewBox="0 0 180 135"><circle cx="130" cy="35" r="14"/><path d="m0 115 55-60 48 50 28-30 49 50v20H0Z"/></svg></div><span class="art-spark art-spark-one">+</span><span class="art-spark art-spark-two">+</span></div>
               <div class="drop-zone-icon" aria-hidden="true"><svg class="icon"><use href="#icon-add" /></svg></div>
               <div class="drop-zone-copy"><h3 id="drop-title">Drop images here</h3><p>Drag individual image files from Explorer.</p><button id="browse-images" class="browse-images-button" type="button">or browse images <svg class="icon"><use href="#icon-right" /></svg></button><span id="drop-hint" class="drop-hint">Your files stay exactly where they are.</span></div>
             </div>
@@ -63,7 +59,7 @@
             <div id="lineup" class="image-grid" aria-label="Images in slideshow order" hidden></div>
             <div id="collection-hint" class="collection-hint" hidden><span><svg class="icon"><use href="#icon-grip" /></svg>Drag to arrange, or use the arrows on each image.</span><span>Previews use your original images.</span></div>
           </section>
-          <section class="launch-panel" aria-label="Launch your slideshow"><div class="launch-copy"><div class="launch-icon"><svg class="icon"><use href="#icon-fullscreen" /></svg></div><div><h2>Ready for the big screen?</h2><p id="runtime-summary">Choose your images to get started.</p></div></div><button id="launch" class="button launch-button" type="button" disabled><svg class="icon"><use href="#icon-play" /></svg>Launch slideshow</button></section>
+          <section class="launch-panel" aria-label="Launch your slideshow"><div class="launch-copy"><div class="launch-icon"><svg class="icon"><use href="#icon-fullscreen" /></svg></div><div><h2>Slideshow</h2><p id="runtime-summary">Add your images to get started.</p></div></div><button id="launch" class="button launch-button" type="button" disabled><svg class="icon"><use href="#icon-play" /></svg>Launch slideshow</button></section>
           <footer class="keyboard-help"><span>When the slideshow is playing</span><span><kbd>Esc</kbd> Exit</span><span><kbd>Space</kbd> Pause</span><span><kbd>←</kbd><kbd>→</kbd> Navigate</span></footer>
         </div>
       </main>

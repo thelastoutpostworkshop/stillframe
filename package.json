@@ -1,6 +1,6 @@
 {
   "name": "stillframe",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "A Windows image organizer and fullscreen slideshow app.",
   "private": true,
   "main": "src/main.cjs",
