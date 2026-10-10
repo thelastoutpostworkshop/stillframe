@@ -193,6 +193,99 @@ async function resizeOrganizer(application, organizer, width, height) {
   await organizer.waitForTimeout(150);
 }
 
+async function organizerNativeState(application) {
+  return application.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/index.html'));
+    return { bounds: window.getBounds(), normalBounds: window.getNormalBounds(),
+      visible: window.isVisible(), maximized: window.isMaximized(), minimized: window.isMinimized() };
+  });
+}
+
+function hasDimensions(bounds, expected) {
+  return Math.abs(bounds.width - expected.width) <= 1 && Math.abs(bounds.height - expected.height) <= 1;
+}
+
+async function verifyWindowPersistence(userDataDirectory) {
+  const sessionPath = path.join(userDataDirectory, 'slideshow-session.json');
+  const savedSession = JSON.parse(await fs.readFile(sessionPath, 'utf8'));
+  let normalSize = { width: 1040, height: 740 };
+  let application;
+  let organizer;
+  async function reopen(maximized) {
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await waitForIds(organizer, savedSession.orderedIds, 'Window restoration must retain the saved image order');
+    await assertThumbnailSize(organizer, savedSession.thumbnailSize);
+    assert.equal(await organizer.locator('#duration').inputValue(), String(savedSession.durationSeconds));
+    assert.equal(await organizer.locator('#loop').isChecked(), savedSession.loop);
+    const state = await eventually(() => organizerNativeState(application),
+      (value) => value.visible && !value.minimized && value.maximized === maximized
+        && hasDimensions(value.normalBounds, normalSize),
+      'Reopening must restore the normal window dimensions and maximized preference');
+    if (!maximized) assert.ok(hasDimensions(state.bounds, normalSize), 'A normal restored window must use the saved outer dimensions');
+  }
+  async function close() {
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    const after = JSON.parse(await fs.readFile(sessionPath, 'utf8'));
+    assert.deepEqual(after, savedSession, 'Window changes must not alter image inventory/order or slideshow/thumbnail preferences');
+  }
+  async function changeState(action, predicate, description) {
+    await application.evaluate(({ BrowserWindow }, name) => {
+      const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/index.html'));
+      window[name]();
+    }, action);
+    await eventually(() => organizerNativeState(application), predicate, description);
+  }
+  try {
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await waitForIds(organizer, savedSession.orderedIds, 'The size durability fixture must finish restoring');
+    await eventually(() => organizerNativeState(application), (state) => state.visible && !state.maximized && !state.minimized,
+      'The normal organizer must be shown before a user resizes it');
+    // Do not wait for a debounce: closing directly after setBounds must persist it.
+    const resized = await application.evaluate(({ BrowserWindow }, size) => {
+      const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/index.html'));
+      window.setBounds({ ...window.getBounds(), width: size.width, height: size.height });
+      return window.getBounds();
+    }, normalSize);
+    assert.ok(hasDimensions(resized, normalSize));
+    await close();
+    await reopen(false);
+    await changeState('maximize', (state) => state.maximized, 'The own organizer must maximize');
+    await close();
+    await reopen(true);
+    await changeState('minimize', (state) => state.minimized, 'A maximized organizer must minimize');
+    await close();
+    await reopen(true);
+    await changeState('unmaximize', (state) => !state.maximized && hasDimensions(state.bounds, normalSize),
+      'Unmaximizing must restore the last normal dimensions');
+    await changeState('minimize', (state) => state.minimized, 'A normal organizer must minimize');
+    await close();
+    await reopen(false);
+    // Explicit quit must save a fresh resize before any debounce/native queue settles.
+    normalSize = { width: 1120, height: 780 };
+    const quit = application.waitForEvent('close', { timeout: 15000 });
+    await application.evaluate(({ app, BrowserWindow }, size) => {
+      const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/index.html'));
+      window.setBounds({ ...window.getBounds(), width: size.width, height: size.height });
+      app.quit();
+    }, normalSize).catch((error) => {
+      if (!/has been closed/.test(error.message)) throw error;
+    });
+    await quit;
+    application = undefined;
+    assert.deepEqual(JSON.parse(await fs.readFile(sessionPath, 'utf8')), savedSession,
+      'Explicit app quit must preserve the collection and display preferences');
+    await reopen(false);
+    await close();
+    const windowState = JSON.parse(await fs.readFile(path.join(userDataDirectory, 'window-state.json'), 'utf8'));
+    assert.ok(hasDimensions(windowState, normalSize), 'The durable window settings must keep the last normal outer dimensions');
+    assert.equal(windowState.maximized, false);
+    assert.equal('x' in windowState || 'y' in windowState, false, 'Window position must not be persisted');
+  } finally {
+    if (application) await application.close().catch(() => {});
+  }
+}
+
 async function assertRestoreDisablesSize(application, organizer, savedSize) {
   // Delay only the isolated test app's restore reply so this cannot depend on disk speed.
   await application.evaluate(({ ipcMain }) => {
@@ -599,6 +692,7 @@ async function main() {
     await fs.rename(temporarilyMissing + '.moved', temporarilyMissing);
     await closeOrganizerNormally(application, organizer);
     application = undefined;
+    await verifyWindowPersistence(userDataDirectory);
     await assertNoThumbnails(userDataDirectory);
 
     // Existing folder sessions migrate once without reintroducing excluded files.
@@ -673,7 +767,7 @@ async function main() {
     await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: native file input/external drops, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/window resize/empty-profile and immediate-close persistence/startup restore guard, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: native file input/external drops, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

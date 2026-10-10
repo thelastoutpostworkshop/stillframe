@@ -6,6 +6,7 @@ const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { addImageFiles, createSession, emptyLibrary, normalizeStoredSettings, restoreImageFiles, scanImageFolder, validatePlaybackOptions } = require('./library.cjs');
+const { MIN_WINDOW_SIZE, readWindowState, writeWindowState } = require('./window-state.cjs');
 
 // Integration runs can keep their temporary preferences separate from the desktop app.
 if (!app.isPackaged && process.env.STILLFRAME_USER_DATA) {
@@ -19,6 +20,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let organizerWindow = null;
+let flushOrganizerWindowState = null;
 let playerWindow = null;
 let activeLibrary = null;
 let activeImagePaths = new Map();
@@ -133,22 +135,76 @@ function webPreferences({ player = false } = {}) {
 }
 
 async function createOrganizerWindow() {
+  const stateFile = path.join(app.getPath('userData'), 'window-state.json');
+  const savedState = readWindowState(stateFile, screen.getPrimaryDisplay().workAreaSize);
   const window = new BrowserWindow({
     title: 'Stillframe',
     icon: path.join(__dirname, '..', 'assets', 'icon.ico'),
-    width: 1280,
-    height: 860,
-    minWidth: 900,
-    minHeight: 640,
+    width: savedState.width,
+    height: savedState.height,
+    minWidth: MIN_WINDOW_SIZE.width,
+    minHeight: MIN_WINDOW_SIZE.height,
     backgroundColor: '#101210',
     show: false,
     autoHideMenuBar: true,
     webPreferences: webPreferences(),
   });
   organizerWindow = window;
+  let currentState = { ...savedState };
+  let restoreCompleted = false;
+  let saveTimer = null;
+  function captureWindowState() {
+    if (window.isDestroyed()) return;
+    const minimized = window.isMinimized();
+    const maximized = window.isMaximized();
+    const fullscreen = window.isFullScreen();
+    // Normal bounds can lag a resize on Windows; visible bounds are current in normal mode.
+    const normalBounds = minimized || maximized || fullscreen ? window.getNormalBounds() : window.getBounds();
+    currentState.width = normalBounds.width;
+    currentState.height = normalBounds.height;
+    // Minimized windows can report false for isMaximized; keep their previous mode.
+    if (restoreCompleted && !minimized && !fullscreen) {
+      currentState.maximized = maximized;
+    }
+  }
+  function flushWindowState() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    captureWindowState();
+    try {
+      // A close/quit may finish before an asynchronous write could complete.
+      writeWindowState(stateFile, currentState);
+    } catch (error) {
+      console.error('Could not save the app window size:', error.message);
+    }
+  }
+  function scheduleWindowState() {
+    captureWindowState();
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushWindowState, 250);
+  }
+  flushOrganizerWindowState = flushWindowState;
   secureWindow(window, organizerUrl);
-  window.once('ready-to-show', () => window.show());
+  window.on('resize', scheduleWindowState);
+  window.on('maximize', () => {
+    currentState.maximized = true;
+    scheduleWindowState();
+  });
+  window.on('unmaximize', scheduleWindowState);
+  window.on('minimize', scheduleWindowState);
+  window.on('restore', scheduleWindowState);
+  window.once('ready-to-show', () => {
+    if (window.isDestroyed()) return;
+    if (savedState.maximized) window.maximize();
+    window.show();
+    restoreCompleted = true;
+    scheduleWindowState();
+  });
+  window.on('close', flushWindowState);
   window.on('closed', () => {
+    // Renderer window.close() can bypass 'close'; persist the captured state before clearing it.
+    flushWindowState();
+    if (flushOrganizerWindowState === flushWindowState) flushOrganizerWindowState = null;
     if (organizerWindow === window) organizerWindow = null;
     if (playerWindow && !playerWindow.isDestroyed()) playerWindow.close();
   });
@@ -313,6 +369,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', (event) => {
+  if (flushOrganizerWindowState) flushOrganizerWindowState();
   if (pendingMutations === 0) return;
   event.preventDefault();
   if (quitDrain) return;
