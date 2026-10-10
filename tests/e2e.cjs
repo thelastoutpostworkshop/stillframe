@@ -143,6 +143,7 @@ async function cardIds(organizer) {
 
 async function waitForIds(organizer, expected, description) {
   await eventually(() => cardIds(organizer), (ids) => JSON.stringify(ids) === JSON.stringify(expected), description);
+  if (expected.length) await eventually(() => organizer.locator('#lineup').isVisible(), Boolean, 'The matching gallery must finish its import/restore operation');
 }
 
 async function setThumbnailSize(organizer, size) {
@@ -281,6 +282,193 @@ async function verifyWindowPersistence(userDataDirectory) {
     assert.ok(hasDimensions(windowState, normalSize), 'The durable window settings must keep the last normal outer dimensions');
     assert.equal(windowState.maximized, false);
     assert.equal('x' in windowState || 'y' in windowState, false, 'Window position must not be persisted');
+  } finally {
+    if (application) await application.close().catch(() => {});
+  }
+}
+
+async function prepareGalleryDrop(organizer, files, point) {
+  await nativeFiles(organizer, files);
+  await organizer.evaluate((position) => {
+    const transfer = new DataTransfer();
+    for (const file of document.getElementById('smoke-native-files').files) transfer.items.add(file);
+    window.__smokeGalleryDrop = { transfer, position };
+    const target = document.elementFromPoint(position.x, position.y);
+    if (!target) throw new Error('The intended gallery drop point is outside the window');
+    for (const type of ['dragenter', 'dragover']) {
+      target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
+        clientX: position.x, clientY: position.y }));
+    }
+  }, point);
+}
+
+async function finishGalleryDrop(organizer) {
+  await organizer.evaluate(() => {
+    const { transfer, position } = window.__smokeGalleryDrop;
+    const target = document.elementFromPoint(position.x, position.y);
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer,
+      clientX: position.x, clientY: position.y }));
+    delete window.__smokeGalleryDrop;
+  });
+}
+
+async function leaveGalleryDrop(organizer) {
+  await organizer.evaluate(() => {
+    const { transfer } = window.__smokeGalleryDrop;
+    document.dispatchEvent(new DragEvent('dragleave', { bubbles: true, dataTransfer: transfer, clientX: -1, clientY: -1 }));
+    delete window.__smokeGalleryDrop;
+  });
+  assert.equal(await organizer.locator('#insertion-marker').isVisible(), false, 'Leaving the window must clear the insertion bar');
+}
+
+async function assertInsertionMarker(organizer, beforeId, index) {
+  const marker = organizer.locator('#insertion-marker');
+  await eventually(() => marker.isVisible(), Boolean, 'Dragging native files over the gallery must show an insertion bar');
+  assert.equal(await marker.getAttribute('data-before-id'), beforeId ?? 'end');
+  assert.equal(await marker.getAttribute('data-insertion-index'), String(index));
+  const bounds = await marker.boundingBox();
+  assert.ok(bounds.width > 0 && bounds.height > bounds.width * 5, 'The insertion marker must be a visible vertical bar');
+}
+
+async function verifyGalleryInsertion(userDataDirectory, paths, unsupportedPath) {
+  const ids = paths.map((file) => crypto.createHash('sha256').update(process.platform === 'win32'
+    ? path.resolve(file).toLowerCase() : path.resolve(file)).digest('hex'));
+  let application;
+  let organizer;
+  let expected = ids.slice(0, 3);
+  async function cardPoint(index, side = 'left') {
+    return organizer.locator('.image-card').nth(index).evaluate((card, half) => {
+      const box = card.getBoundingClientRect();
+      return { x: box.x + box.width * (half === 'right' ? .75 : .25), y: box.y + 80 };
+    }, side);
+  }
+  async function drop(files, point, beforeId, index) {
+    await prepareGalleryDrop(organizer, files, point);
+    await assertInsertionMarker(organizer, beforeId, index);
+    await finishGalleryDrop(organizer);
+    assert.equal(await organizer.locator('#insertion-marker').isVisible(), false, 'Dropping must clear the insertion bar');
+  }
+  try {
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'The placement profile must finish restoring');
+    await organizer.locator('#image-files').setInputFiles(paths.slice(0, 3));
+    await waitForIds(organizer, expected, 'Placement fixtures must start in native-input order');
+    const dimensions = await assertThumbnailSize(organizer, 220);
+    const below = await organizer.locator('.image-card').last().evaluate((card) => {
+      const r = card.getBoundingClientRect(); return { x: r.x + 50, y: r.bottom + 30 };
+    });
+    await drop([paths[9]], below, null, expected.length);
+    expected.push(ids[9]);
+    await waitForIds(organizer, expected, 'Blank space below the last row must append');
+    // Left and right card halves describe before/after insertion positions.
+    await drop([paths[3]], await cardPoint(0), ids[0], 0);
+    expected.unshift(ids[3]);
+    await waitForIds(organizer, expected, 'A drop before the first card must insert at the beginning');
+    const gap = await organizer.locator('.image-card').evaluateAll((cards) => {
+      const left = cards[1].getBoundingClientRect(); const right = cards[2].getBoundingClientRect();
+      return { x: (left.right + right.x) / 2, y: left.y + 80 };
+    });
+    const beforeBoxes = await organizer.locator('.image-card').evaluateAll((cards) => cards.map((card) => {
+      const r = card.getBoundingClientRect(); return [r.x, r.y, r.width, r.height];
+    }));
+    await prepareGalleryDrop(organizer, [paths[4], paths[5], paths[0], unsupportedPath], gap);
+    await assertInsertionMarker(organizer, ids[1], 2);
+    const afterBoxes = await organizer.locator('.image-card').evaluateAll((cards) => cards.map((card) => {
+      const r = card.getBoundingClientRect(); return [r.x, r.y, r.width, r.height];
+    }));
+    assert.deepEqual(afterBoxes, beforeBoxes, 'Showing an overlay insertion bar must not move or resize existing cards');
+    await organizer.screenshot({ path: path.join(artifactDirectory, 'placement-between-images-smoke.png') });
+    await finishGalleryDrop(organizer);
+    expected.splice(2, 0, ids[4], ids[5]);
+    await waitForIds(organizer, expected, 'A multi-file gap drop must retain incoming order without moving selected duplicates');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-added-count'), '2');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-skipped-count'), '2');
+    await assertThumbnailSize(organizer, 220, dimensions);
+    await drop([paths[6]], await cardPoint(0, 'right'), expected[1], 1);
+    expected.splice(1, 0, ids[6]);
+    await waitForIds(organizer, expected, 'The right half of a card must insert after that card');
+    const end = await organizer.locator('.image-card').last().evaluate((card) => {
+      const r = card.getBoundingClientRect(); const grid = document.getElementById('lineup').getBoundingClientRect();
+      return { x: Math.min(r.right + 30, grid.right - 14), y: r.y + 70 };
+    });
+    await drop([paths[7]], end, null, expected.length);
+    expected.push(ids[7]);
+    await waitForIds(organizer, expected, 'Blank space beyond the final card must append');
+    await organizer.locator(`.image-card[data-image-id="${ids[4]}"]`).getByRole('button', { name: /^Remove / }).click();
+    expected.splice(expected.indexOf(ids[4]), 1);
+    await drop([paths[4]], await cardPoint(1), expected[1], 1);
+    expected.splice(1, 0, ids[4]);
+    await waitForIds(organizer, expected, 'Re-dropping an excluded original must restore it at the indicated position');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-added-count'), '1');
+    assert.equal(await organizer.locator('#import-feedback').getAttribute('data-skipped-count'), '0');
+
+    // At the minimum size, blank space right of a wrapped row inserts before the next row.
+    await resizeOrganizer(application, organizer, 900, 640);
+    const edges = await organizer.locator('#lineup').evaluate((grid) => {
+      const r = grid.getBoundingClientRect();
+      return { bottom: { x: r.x + 25, y: r.bottom - 8 }, top: { x: r.x + 25, y: r.y + 8 } };
+    });
+    await prepareGalleryDrop(organizer, [paths[8]], edges.bottom);
+    await eventually(() => organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), (top) => top > 300,
+      'An external file drag near the gallery bottom must scroll towards later images');
+    await eventually(() => organizer.locator('#insertion-marker').evaluate((marker) => ({
+      index: Number(marker.dataset.insertionIndex), visible: !marker.hidden,
+    })), (marker) => marker.visible && marker.index >= 4, 'The insertion bar must follow the later rows while autoscrolling');
+    await organizer.screenshot({ path: path.join(artifactDirectory, 'placement-autoscroll-smoke.png') });
+    await organizer.evaluate((position) => {
+      const drag = window.__smokeGalleryDrop; drag.position = position;
+      document.elementFromPoint(position.x, position.y).dispatchEvent(new DragEvent('dragover', {
+        bubbles: true, cancelable: true, dataTransfer: drag.transfer, clientX: position.x, clientY: position.y,
+      }));
+    }, edges.top);
+    await eventually(() => organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), (top) => top === 0,
+      'An external file drag near the gallery top must scroll back to earlier images');
+    await leaveGalleryDrop(organizer);
+    await prepareGalleryDrop(organizer, [paths[8]], edges.bottom);
+    await eventually(() => organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), (top) => top > 40,
+      'The held file drag must start scrolling again');
+    await leaveGalleryDrop(organizer);
+    const stoppedScroll = await organizer.locator('#lineup').evaluate((grid) => grid.scrollTop);
+    await organizer.waitForTimeout(180);
+    assert.equal(await organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), stoppedScroll,
+      'Clearing the drag must stop its animation-frame autoscroll');
+    await organizer.locator('#lineup').evaluate((grid) => { grid.scrollTop = 0; });
+    const wrapped = await organizer.locator('.image-card').evaluateAll((cards) => {
+      const second = cards[1].getBoundingClientRect(); const next = cards[2].getBoundingClientRect();
+      const grid = document.getElementById('lineup').getBoundingClientRect();
+      if (next.y <= second.y) throw new Error('The narrow test window must wrap its fixed-width cards');
+      return { x: Math.min(second.right + 35, grid.right - 14), y: second.y + 80 };
+    });
+    await prepareGalleryDrop(organizer, [paths[8]], wrapped);
+    await assertInsertionMarker(organizer, expected[2], 2);
+    await organizer.screenshot({ path: path.join(artifactDirectory, 'placement-wrapped-gutter-smoke.png') });
+    await leaveGalleryDrop(organizer);
+    await prepareGalleryDrop(organizer, [paths[8]], wrapped);
+    await assertInsertionMarker(organizer, expected[2], 2);
+    await finishGalleryDrop(organizer);
+    expected.splice(2, 0, ids[8]);
+    // Close immediately after dispatching the import, before awaiting its response.
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await waitForIds(organizer, expected, 'A positioned drop must survive an immediate close and reopen');
+    await assertThumbnailSize(organizer, 220, dimensions);
+    assert.equal(await organizer.locator('#insertion-marker').isVisible(), false);
+    await organizer.locator('.image-card').nth(1).dragTo(organizer.locator('.image-card').nth(0));
+    [expected[0], expected[1]] = [expected[1], expected[0]];
+    await waitForIds(organizer, expected, 'Internal card dragging must still reorder normally after file insertion');
+    assert.equal(await organizer.locator('#insertion-marker').isVisible(), false, 'Internal dragging must not leave a file-insertion marker');
+    const player = await openPlayer(application, organizer);
+    await player.keyboard.press('Space');
+    const playback = await player.evaluate(() => window.slideshow.getPlayback());
+    assert.deepEqual(playback.images.map((image) => image.id), expected, 'Playback must use the placed and internally reordered sequence');
+    await escapePlayer(player, application);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    await assertNoThumbnails(userDataDirectory);
+  } catch (error) {
+    if (organizer && !organizer.isClosed()) await organizer.screenshot({ path: path.join(artifactDirectory, 'placement-smoke-failure.png') }).catch(() => {});
+    throw error;
   } finally {
     if (application) await application.close().catch(() => {});
   }
@@ -450,15 +638,18 @@ async function main() {
   const primaryDirectory = path.join(sourceDirectory, 'Photos #100% étude');
   const secondaryDirectory = path.join(sourceDirectory, 'A different folder');
   const legacyDirectory = path.join(sourceDirectory, 'Legacy folder');
+  const placementDirectory = path.join(sourceDirectory, 'Placement originals');
   const userDataDirectory = path.join(temporaryDirectory, 'user-data');
   const legacyUserDataDirectory = path.join(temporaryDirectory, 'legacy-user-data');
   const unavailableUserDataDirectory = path.join(temporaryDirectory, 'unavailable-user-data');
+  const placementUserDataDirectory = path.join(temporaryDirectory, 'placement-user-data');
   let application;
   let organizer;
   try {
     await fs.mkdir(primaryDirectory, { recursive: true });
     await fs.mkdir(secondaryDirectory);
     await fs.mkdir(legacyDirectory);
+    await fs.mkdir(placementDirectory);
     await fs.mkdir(artifactDirectory, { recursive: true });
     for (const name of [...expectedNames].reverse()) {
       await fs.writeFile(path.join(primaryDirectory, name), png);
@@ -469,6 +660,12 @@ async function main() {
     await fs.writeFile(unsupportedPath, 'This must be skipped without changing the source.');
     await fs.mkdir(path.join(primaryDirectory, 'subfolder'));
     await fs.writeFile(path.join(primaryDirectory, 'subfolder', 'never-imported.png'), png);
+    const placementPaths = [];
+    for (let index = 0; index < 10; index++) {
+      const file = path.join(placementDirectory, `placement ${index + 1}.png`);
+      await fs.writeFile(file, index === 1 ? makeFixturePng(portraitSize.width, portraitSize.height) : png);
+      placementPaths.push(await fs.realpath(file));
+    }
     const sourceBefore = await snapshotDirectory(sourceDirectory);
     const primaryPaths = await Promise.all(expectedNames.map((name) => fs.realpath(path.join(primaryDirectory, name))));
     const secondaryPath = await fs.realpath(path.join(secondaryDirectory, expectedNames[0]));
@@ -694,6 +891,7 @@ async function main() {
     application = undefined;
     await verifyWindowPersistence(userDataDirectory);
     await assertNoThumbnails(userDataDirectory);
+    await verifyGalleryInsertion(placementUserDataDirectory, placementPaths, unsupportedPath);
 
     // Existing folder sessions migrate once without reintroducing excluded files.
     await fs.mkdir(legacyUserDataDirectory);
@@ -767,7 +965,7 @@ async function main() {
     await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: native file input/external drops, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: native file input/positioned external drops/vertical marker/edge autoscroll, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

@@ -45,11 +45,23 @@ async function resolveImagePaths(filePaths) {
   }));
 }
 
+function validateImportPlacement(placement) {
+  if (placement === undefined) return undefined;
+  if (!placement || typeof placement !== 'object' || Array.isArray(placement)
+    || Object.keys(placement).length !== 1 || Object.keys(placement)[0] !== 'beforeId'
+    || (placement.beforeId !== null && typeof placement.beforeId !== 'string')) {
+    throw new Error('Choose a valid image insertion position.');
+  }
+  return { beforeId: placement.beforeId };
+}
+
 /** Import original files in supplied order without copying or generating previews. */
-async function addImageFiles(filePaths, currentLibrary = null, currentImagePaths = new Map()) {
+async function addImageFiles(filePaths, currentLibrary = null, currentImagePaths = new Map(), placement) {
+  const insertion = validateImportPlacement(placement);
   const current = currentLibrary || emptyLibrary();
   const images = current.images.map((image) => ({ ...image }));
   const orderedIds = [...current.orderedIds];
+  const addedIds = [];
   const imagePaths = new Map(currentImagePaths);
   const positions = new Map(images.map((image, index) => [image.id, index]));
   const selected = new Set(orderedIds);
@@ -67,11 +79,14 @@ async function addImageFiles(filePaths, currentLibrary = null, currentImagePaths
     }
     if (selected.has(image.id)) { skippedCount += 1; continue; }
     selected.add(image.id);
-    orderedIds.push(image.id);
+    addedIds.push(image.id);
     addedCount += 1;
   }
+  const anchorIndex = typeof insertion?.beforeId === 'string' ? orderedIds.indexOf(insertion.beforeId) : -1;
+  const insertionIndex = anchorIndex >= 0 ? anchorIndex : orderedIds.length;
+  const placedOrder = orderedIds.slice(0, insertionIndex).concat(addedIds, orderedIds.slice(insertionIndex));
   return {
-    library: { images, orderedIds, ...normalizeStoredSettings(current), addedCount, skippedCount },
+    library: { images, orderedIds: placedOrder, ...normalizeStoredSettings(current), addedCount, skippedCount },
     imagePaths,
   };
 }
@@ -232,6 +247,7 @@ module.exports = {
   compareImageNames,
   createImageId,
   emptyLibrary,
+  validateImportPlacement,
   addImageFiles,
   restoreImageFiles,
   createSession,

@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { addImageFiles, createSession, emptyLibrary, normalizeStoredSettings, restoreImageFiles, scanImageFolder, validatePlaybackOptions } = require('./library.cjs');
+const { addImageFiles, createSession, emptyLibrary, normalizeStoredSettings, restoreImageFiles, scanImageFolder, validateImportPlacement, validatePlaybackOptions } = require('./library.cjs');
 const { MIN_WINDOW_SIZE, readWindowState, writeWindowState } = require('./window-state.cjs');
 
 // Integration runs can keep their temporary preferences separate from the desktop app.
@@ -271,11 +271,12 @@ async function createPlayerWindow(options) {
 }
 
 function registerIpc() {
-  ipcMain.handle('slideshow:add-images', (event, filePaths) => {
+  ipcMain.handle('slideshow:add-images', (event, filePaths, placement) => {
     authorize(event, organizerWindow, organizerUrl);
+    const insertion = validateImportPlacement(placement);
     return enqueueMutation(async () => {
       await ensureLibraryInitialized();
-      const imported = await addImageFiles(filePaths, activeLibrary, activeImagePaths);
+      const imported = await addImageFiles(filePaths, activeLibrary, activeImagePaths, insertion);
       await persistLibrary(imported.library, imported.imagePaths);
       activeLibrary = imported.library;
       activeImagePaths = imported.imagePaths;

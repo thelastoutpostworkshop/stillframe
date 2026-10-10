@@ -7,7 +7,7 @@
     dropZone: $("drop-zone"), dropTitle: $("drop-title"), dropHint: $("drop-hint"), feedback: $("import-feedback"),
     duration: $("duration"), durationField: $("duration-field"), durationError: $("duration-error"), loop: $("loop"),
     thumbnailSize: $("thumbnail-size"), thumbnailSizeValue: $("thumbnail-size-value"),
-    loading: $("loading-state"), lineup: $("lineup"),
+    loading: $("loading-state"), lineup: $("lineup"), insertionMarker: $("insertion-marker"),
     hint: $("collection-hint"), count: $("image-count"), reset: $("reset-order"), launch: $("launch"),
     runtime: $("runtime-summary"), alert: $("alert"), alertMessage: $("alert-message"), dismiss: $("dismiss-alert"),
     status: $("save-status"), announcer: $("announcer"),
@@ -29,6 +29,9 @@
   let importQueue = Promise.resolve();
   let pendingImports = 0;
   let externalDragDepth = 0;
+  let externalInsertion = null;
+  let externalDragPointer = null;
+  let externalScrollFrame = null;
   let initializationPromise = Promise.resolve();
 
   const api = window.slideshow;
@@ -117,6 +120,13 @@
     controls.addImages.disabled = loading;
     controls.browseImages.disabled = loading;
     controls.dropZone.setAttribute("aria-busy", String(loading));
+    controls.lineup.querySelectorAll(".image-card").forEach((card, index) => {
+      card.draggable = !loading;
+      card.querySelector(".remove-image").disabled = loading;
+      card.querySelector('[data-action="earlier"]').disabled = loading || index === 0;
+      card.querySelector('[data-action="later"]').disabled = loading || index === orderedIds.length - 1;
+    });
+    if (loading) hideInsertionMarker();
     renderStates();
     refreshSummary();
   }
@@ -195,6 +205,7 @@
   }
 
   function moveImage(id, targetIndex, focusDirection) {
+    if (isLoading) return;
     const from = orderedIds.indexOf(id);
     if (from === -1 || targetIndex < 0 || targetIndex >= orderedIds.length || from === targetIndex) return;
     orderedIds.splice(from, 1);
@@ -212,6 +223,7 @@
   }
 
   function removeImage(id) {
+    if (isLoading) return;
     const index = orderedIds.indexOf(id);
     const image = library.images.find((item) => item.id === id);
     orderedIds = orderedIds.filter((value) => value !== id);
@@ -233,7 +245,7 @@
     button.dataset.action = direction;
     button.setAttribute("aria-label", `Move ${image.name} ${direction}`);
     button.title = `Move ${direction}`;
-    button.disabled = earlier ? index === 0 : index === orderedIds.length - 1;
+    button.disabled = isLoading || (earlier ? index === 0 : index === orderedIds.length - 1);
     button.append(icon(earlier ? "left" : "right"));
     button.addEventListener("click", () => moveImage(image.id, index + (earlier ? -1 : 1), direction));
     return button;
@@ -248,7 +260,7 @@
       const card = document.createElement("article");
       card.className = "image-card";
       card.dataset.imageId = id;
-      card.draggable = true;
+      card.draggable = !isLoading;
       card.setAttribute("aria-label", `Image ${index + 1} of ${orderedIds.length}: ${image.name}`);
       const preview = document.createElement("div");
       preview.className = "image-card-preview";
@@ -270,6 +282,7 @@
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "remove-image";
+      remove.disabled = isLoading;
       remove.setAttribute("aria-label", `Remove ${image.name} from slideshow`);
       remove.title = "Remove from slideshow (keeps the original file)";
       remove.append(icon("close"));
@@ -294,7 +307,8 @@
       details.append(name, actions);
       card.append(preview, details);
       card.addEventListener("dragstart", (event) => {
-        if (event.target.closest("button")) { event.preventDefault(); return; }
+        if (isLoading || event.target.closest("button")) { event.preventDefault(); return; }
+        clearExternalDrag();
         draggedId = id;
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData("text/plain", id);
@@ -337,7 +351,7 @@
     announce(message);
   }
 
-  function addFiles(files) {
+  function addFiles(files, placement) {
     if (!files.length || !api || closeInProgress) return Promise.resolve();
     pendingImports += 1;
     setLoading(true);
@@ -347,11 +361,7 @@
       controls.feedback.hidden = true;
       try {
         if (!await saveSession(true)) return;
-        const previousOrder = [...orderedIds];
-        const next = normalizeLibrary(await api.addFiles(files));
-        const availableIds = new Set(next.images.map((image) => image.id));
-        const previousIds = new Set(previousOrder);
-        next.orderedIds = [...previousOrder.filter((id) => availableIds.has(id)), ...next.orderedIds.filter((id) => !previousIds.has(id))];
+        const next = normalizeLibrary(await api.addFiles(files, placement));
         applyLibrary(next, true);
         await saveSession(true);
         showImportFeedback(next.addedCount, next.skippedCount);
@@ -369,8 +379,105 @@
     return Array.from(event.dataTransfer?.types || []).includes("Files");
   }
 
+  function hideInsertionMarker() {
+    externalInsertion = null;
+    controls.insertionMarker.hidden = true;
+    delete controls.insertionMarker.dataset.beforeId;
+    delete controls.insertionMarker.dataset.insertionIndex;
+  }
+
+  function insertionAtPointer(x, y) {
+    const gridBounds = controls.lineup.getBoundingClientRect();
+    if (isLoading || controls.lineup.hidden || x < gridBounds.left || x > gridBounds.right || y < gridBounds.top || y > gridBounds.bottom) return null;
+    const cards = [...controls.lineup.querySelectorAll(".image-card")].map((card, index) => ({ card, index, bounds: card.getBoundingClientRect() }));
+    if (!cards.length) return null;
+    const rows = [];
+    cards.forEach((item) => {
+      let row = rows[rows.length - 1];
+      if (!row || Math.abs(row.top - item.bounds.top) > 1) {
+        row = { top: item.bounds.top, bottom: item.bounds.bottom, cards: [] };
+        rows.push(row);
+      }
+      row.cards.push(item);
+      row.bottom = Math.max(row.bottom, item.bounds.bottom);
+    });
+    const gap = parseFloat(getComputedStyle(controls.lineup).columnGap) || 12;
+    let target;
+    let markerX;
+    let index;
+    if (y < rows[0].top) {
+      target = cards[0];
+      index = 0;
+      markerX = target.bounds.left - gap / 2;
+    } else if (y > rows[rows.length - 1].bottom) {
+      target = cards[cards.length - 1];
+      index = cards.length;
+      markerX = target.bounds.right + gap / 2;
+    } else {
+      const distance = (row) => Math.max(row.top - y, y - row.bottom, 0);
+      const row = rows.reduce((nearest, item) => distance(item) < distance(nearest) ? item : nearest);
+      target = row.cards.find((item) => x < item.bounds.left + item.bounds.width / 2);
+      if (target) {
+        index = target.index;
+        markerX = target.bounds.left - gap / 2;
+      } else {
+        target = row.cards[row.cards.length - 1];
+        index = target.index + 1;
+        markerX = target.bounds.right + gap / 2;
+      }
+    }
+    return { beforeId: orderedIds[index] ?? null, index, markerX, top: Math.max(target.bounds.top, gridBounds.top + 2), bottom: Math.min(target.bounds.bottom, gridBounds.bottom - 2) };
+  }
+
+  function updateInsertionMarker(x, y) {
+    const insertion = insertionAtPointer(x, y);
+    if (!insertion) { hideInsertionMarker(); return; }
+    externalInsertion = insertion;
+    const marker = controls.insertionMarker;
+    const collection = controls.lineup.closest(".collection");
+    const bounds = collection.getBoundingClientRect();
+    marker.style.left = `${insertion.markerX - bounds.left - collection.clientLeft - 1.5}px`;
+    marker.style.top = `${insertion.top - bounds.top - collection.clientTop}px`;
+    marker.style.height = `${Math.max(0, insertion.bottom - insertion.top)}px`;
+    marker.dataset.beforeId = insertion.beforeId ?? "end";
+    marker.dataset.insertionIndex = String(insertion.index);
+    marker.hidden = insertion.bottom - insertion.top < 8;
+  }
+
+  function externalScrollAmount() {
+    if (!externalDragPointer || isLoading || controls.lineup.hidden) return 0;
+    const bounds = controls.lineup.getBoundingClientRect();
+    const { x, y } = externalDragPointer;
+    if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return 0;
+    const edge = Math.min(44, bounds.height / 4);
+    if (y < bounds.top + edge) return -Math.ceil(14 * (bounds.top + edge - y) / edge);
+    if (y > bounds.bottom - edge) return Math.ceil(14 * (y - bounds.bottom + edge) / edge);
+    return 0;
+  }
+
+  function autoScrollExternalDrag() {
+    externalScrollFrame = null;
+    const amount = externalScrollAmount();
+    if (!amount) return;
+    const previous = controls.lineup.scrollTop;
+    controls.lineup.scrollTop += amount;
+    if (controls.lineup.scrollTop === previous) return;
+    updateInsertionMarker(externalDragPointer.x, externalDragPointer.y);
+    externalScrollFrame = requestAnimationFrame(autoScrollExternalDrag);
+  }
+
+  function updateExternalDrag(event) {
+    externalDragPointer = { x: event.clientX, y: event.clientY };
+    updateInsertionMarker(event.clientX, event.clientY);
+    if (externalScrollFrame === null && externalScrollAmount()) externalScrollFrame = requestAnimationFrame(autoScrollExternalDrag);
+  }
+
   function clearExternalDrag() {
     externalDragDepth = 0;
+    externalDragPointer = null;
+    if (externalScrollFrame !== null) cancelAnimationFrame(externalScrollFrame);
+    externalScrollFrame = null;
+    hideInsertionMarker();
     controls.dropZone.classList.remove("is-dragging-over");
     document.body.classList.remove("receiving-files");
   }
@@ -400,6 +507,7 @@
     externalDragDepth += 1;
     controls.dropZone.classList.add("is-dragging-over");
     document.body.classList.add("receiving-files");
+    updateExternalDrag(event);
   });
   document.addEventListener("dragover", (event) => {
     if (!isFileDrag(event)) return;
@@ -407,6 +515,7 @@
     event.dataTransfer.dropEffect = "copy";
     controls.dropZone.classList.add("is-dragging-over");
     document.body.classList.add("receiving-files");
+    updateExternalDrag(event);
   });
   document.addEventListener("dragleave", (event) => {
     if (!isFileDrag(event) && !externalDragDepth) return;
@@ -416,12 +525,15 @@
   document.addEventListener("drop", (event) => {
     event.preventDefault();
     const hasFiles = isFileDrag(event);
+    if (hasFiles) updateInsertionMarker(event.clientX, event.clientY);
+    const placement = hasFiles && externalInsertion ? { beforeId: externalInsertion.beforeId } : undefined;
     clearExternalDrag();
     if (!hasFiles) return;
     event.stopPropagation();
-    addFiles(Array.from(event.dataTransfer.files || []));
+    addFiles(Array.from(event.dataTransfer.files || []), placement);
   }, true);
   document.addEventListener("dragend", clearExternalDrag);
+  window.addEventListener("blur", clearExternalDrag);
   controls.launch.addEventListener("click", launch);
   controls.dismiss.addEventListener("click", () => { controls.alert.hidden = true; });
   controls.reset.addEventListener("click", () => {

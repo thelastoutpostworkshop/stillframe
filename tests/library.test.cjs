@@ -11,6 +11,7 @@ const {
   createImageId,
   emptyLibrary,
   addImageFiles,
+  validateImportPlacement,
   restoreImageFiles,
   createSession,
   normalizeStoredSettings,
@@ -181,6 +182,105 @@ test('dropping excluded images adds them back after the selected order without m
   assert.equal(imported.library.thumbnailSize, 280);
   assert.deepEqual(first.library, originalLibrary);
   assert.deepEqual([...first.imagePaths], originalPaths);
+});
+
+test('import placement accepts only an optional beforeId string or explicit end position', async () => {
+  assert.equal(validateImportPlacement(undefined), undefined);
+  for (const beforeId of [null, 'selected-id', 'stale-id', '']) {
+    const placement = { beforeId };
+    assert.deepEqual(validateImportPlacement(placement), placement);
+    assert.notEqual(validateImportPlacement(placement), placement);
+  }
+  for (const placement of [null, false, 2, 'selected-id', [], {}, { beforeId: undefined },
+    { beforeId: 1 }, { beforeId: [] }, { beforeId: null, extra: true }, Object.create({ beforeId: null }),
+    Object.defineProperty({ extra: true }, 'beforeId', { value: null })]) {
+    assert.throws(() => validateImportPlacement(placement), /insertion position/);
+    await assert.rejects(addImageFiles([], null, new Map(), placement), /insertion position/);
+  }
+});
+
+test('new files insert before the first or middle anchor, after a card, or at the end in incoming order', async (t) => {
+  const directory = await temporarySource(t);
+  const files = ['a.png', 'b.png', 'c.png', 'new 2.png', 'new 1.png'].map((name) => path.join(directory, name));
+  await Promise.all(files.map((filename) => fs.writeFile(filename, `original ${path.basename(filename)}`)));
+  const first = await addImageFiles(files.slice(0, 3));
+  first.library.durationSeconds = 8.5;
+  first.library.loop = false;
+  first.library.thumbnailSize = 297;
+  const [a, b, c] = first.library.orderedIds;
+  const addedIds = await Promise.all(files.slice(3).map(async (filename) => createImageId(await fs.realpath(filename))));
+  const originalLibrary = structuredClone(first.library);
+  const originalPaths = [...first.imagePaths];
+  const before = await sourceSnapshot(directory);
+  const cases = [
+    [{ beforeId: a }, [...addedIds, a, b, c]],
+    [{ beforeId: b }, [a, ...addedIds, b, c]],
+    [{ beforeId: c }, [a, b, ...addedIds, c]],
+    [{ beforeId: null }, [a, b, c, ...addedIds]],
+    [undefined, [a, b, c, ...addedIds]],
+  ];
+  for (const [placement, expected] of cases) {
+    const imported = await addImageFiles(files.slice(3), first.library, first.imagePaths, placement);
+    assert.deepEqual(imported.library.orderedIds, expected);
+    assert.equal(imported.library.addedCount, 2);
+    assert.equal(imported.library.skippedCount, 0);
+    assert.equal(imported.library.durationSeconds, 8.5);
+    assert.equal(imported.library.loop, false);
+    assert.equal(imported.library.thumbnailSize, 297);
+    const saved = createSession(imported.library, imported.imagePaths);
+    assert.deepEqual(saved.orderedIds, expected, 'The persistence candidate must already contain its final placed order');
+    assert.deepEqual((await restoreImageFiles(saved)).library.orderedIds, expected);
+    assert.deepEqual(first.library, originalLibrary);
+    assert.deepEqual([...first.imagePaths], originalPaths);
+  }
+  assert.deepEqual(await sourceSnapshot(directory), before, 'Placement imports must never write original files or thumbnails');
+});
+
+test('placed imports keep selected duplicates in place and interleave new and excluded files in incoming order', async (t) => {
+  const directory = await temporarySource(t);
+  const files = ['a.png', 'b.png', 'c.png', 'd.png', 'e.png', 'notes.txt'].map((name) => path.join(directory, name));
+  await Promise.all(files.map((filename) => fs.writeFile(filename, 'original')));
+  const first = await addImageFiles(files.slice(0, 3));
+  const [a, b, c] = first.library.orderedIds;
+  first.library.orderedIds = [c, a];
+  const originalLibrary = structuredClone(first.library);
+  const originalPaths = [...first.imagePaths];
+  const before = await sourceSnapshot(directory);
+  const imported = await addImageFiles(
+    [files[3], files[2], files[5], files[1], files[3], files[4], path.join(directory, 'missing.png')],
+    first.library, first.imagePaths, { beforeId: a },
+  );
+  const d = imported.library.images.find((image) => image.name === 'd.png').id;
+  const e = imported.library.images.find((image) => image.name === 'e.png').id;
+  assert.deepEqual(imported.library.orderedIds, [c, d, b, e, a]);
+  assert.equal(imported.library.addedCount, 3);
+  assert.equal(imported.library.skippedCount, 4);
+  assert.equal(imported.library.images.length, 5);
+  assert.deepEqual(first.library, originalLibrary);
+  assert.deepEqual([...first.imagePaths], originalPaths);
+  assert.deepEqual(await sourceSnapshot(directory), before);
+
+  const duplicates = await addImageFiles([files[0], files[2]], first.library, first.imagePaths, { beforeId: c });
+  assert.deepEqual(duplicates.library.orderedIds, [c, a], 'Existing selected files must keep their positions');
+  assert.equal(duplicates.library.addedCount, 0);
+  assert.equal(duplicates.library.skippedCount, 2);
+});
+
+test('an unknown or no-longer-selected anchor falls back to the end even when that anchor is re-added', async (t) => {
+  const directory = await temporarySource(t);
+  const files = ['a.png', 'b.png', 'new.png'].map((name) => path.join(directory, name));
+  await Promise.all(files.map((filename) => fs.writeFile(filename, 'original')));
+  const first = await addImageFiles(files.slice(0, 2));
+  const [a, b] = first.library.orderedIds;
+  first.library.orderedIds = [a];
+  for (const beforeId of ['stale-id', b]) {
+    const imported = await addImageFiles([files[2], files[1]], first.library, first.imagePaths, { beforeId });
+    const added = imported.library.images.find((image) => image.name === 'new.png').id;
+    assert.deepEqual(imported.library.orderedIds, [a, added, b]);
+    assert.equal(imported.library.addedCount, 2);
+    assert.equal(imported.library.skippedCount, 0);
+  }
+  assert.deepEqual((await addImageFiles([], null, new Map(), { beforeId: 'missing-anchor' })).library, emptyLibrary());
 });
 
 test('invalid initial imports return an empty library and preserve existing preferences', async (t) => {
