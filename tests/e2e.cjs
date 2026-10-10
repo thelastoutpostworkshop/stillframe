@@ -323,11 +323,142 @@ async function leaveGalleryDrop(organizer) {
 
 async function assertInsertionMarker(organizer, beforeId, index) {
   const marker = organizer.locator('#insertion-marker');
-  await eventually(() => marker.isVisible(), Boolean, 'Dragging native files over the gallery must show an insertion bar');
+  await eventually(() => marker.isVisible(), Boolean, 'Dragging over the gallery must show an insertion bar');
   assert.equal(await marker.getAttribute('data-before-id'), beforeId ?? 'end');
   assert.equal(await marker.getAttribute('data-insertion-index'), String(index));
   const bounds = await marker.boundingBox();
   assert.ok(bounds.width > 0 && bounds.height > bounds.width * 5, 'The insertion marker must be a visible vertical bar');
+}
+
+async function holdCardDrag(application, organizer, sourceId, point) {
+  // Keep this app focused: a genuine native drag is cancelled by window blur.
+  await application.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/index.html'));
+    window.focus();
+  });
+  const source = organizer.locator(`.image-card[data-image-id="${sourceId}"]`);
+  await source.scrollIntoViewIfNeeded();
+  const bounds = await source.boundingBox();
+  await organizer.mouse.move(bounds.x + bounds.width / 4, bounds.y + 80);
+  await organizer.mouse.down();
+  await organizer.mouse.move(bounds.x + bounds.width / 4 + 12, bounds.y + 80, { steps: 3 });
+  await eventually(() => source.evaluate((card) => card.classList.contains('dragging')), Boolean,
+    'The actual mouse drag must start an internal card move');
+  // Chromium needs another move to dispatch dragover after entering a target.
+  await organizer.mouse.move(point.x, point.y, { steps: 5 });
+  await organizer.mouse.move(point.x, point.y);
+}
+
+async function verifyInternalGalleryReorder(application, organizer, initialOrder, dimensions) {
+  const expected = [...initialOrder];
+  async function point(index, side = 'left') {
+    return organizer.locator('.image-card').nth(index).evaluate((card, half) => {
+      const r = card.getBoundingClientRect();
+      return { x: r.x + r.width * (half === 'right' ? .75 : .25), y: r.y + 80 };
+    }, side);
+  }
+  async function move(sourceIndex, position, rawIndex, description) {
+    const sourceId = expected[sourceIndex];
+    await holdCardDrag(application, organizer, sourceId, position);
+    await assertInsertionMarker(organizer, expected[rawIndex] ?? null, rawIndex);
+    await organizer.mouse.up();
+    const [id] = expected.splice(sourceIndex, 1);
+    expected.splice(rawIndex - (sourceIndex < rawIndex ? 1 : 0), 0, id);
+    await waitForIds(organizer, expected, description);
+    assert.equal(await organizer.locator('#insertion-marker').isVisible(), false, 'An internal drop must clear its insertion bar');
+    assert.equal(await organizer.locator('.image-card.dragging').count(), 0, 'Replacing cards after a move must clear the native drag state');
+  }
+  await resizeOrganizer(application, organizer, 1280, 860);
+  await organizer.locator('#lineup').evaluate((grid) => { grid.scrollTop = 0; });
+  // Both halves of the source describe its existing slot and must be harmless.
+  for (const side of ['left', 'right']) {
+    await holdCardDrag(application, organizer, expected[0], await point(0, side));
+    await assertInsertionMarker(organizer, expected[side === 'left' ? 0 : 1], side === 'left' ? 0 : 1);
+    await organizer.mouse.up();
+    assert.deepEqual(await cardIds(organizer), expected, 'Dropping on either half of the source must keep its position');
+    assert.equal(await organizer.locator('#insertion-marker').isVisible(), false);
+  }
+  await move(0, await point(1, 'right'), 2, 'The right half must move a preceding card after its target without an off-by-one error');
+  await move(2, await point(0), 0, 'The left half must move a later card before its target');
+  const gap = await organizer.locator('.image-card').evaluateAll((cards) => {
+    const a = cards[1].getBoundingClientRect(); const b = cards[2].getBoundingClientRect();
+    return { x: (a.right + b.x) / 2, y: a.y + 80 };
+  });
+  const boxes = await organizer.locator('.image-card').evaluateAll((cards) => cards.map((card) => {
+    const r = card.getBoundingClientRect(); return [r.x, r.y, r.width, r.height];
+  }));
+  await holdCardDrag(application, organizer, expected[0], gap);
+  await assertInsertionMarker(organizer, expected[2], 2);
+  assert.deepEqual(await organizer.locator('.image-card').evaluateAll((cards) => cards.map((card) => {
+    const r = card.getBoundingClientRect(); return [r.x, r.y, r.width, r.height];
+  })), boxes, 'An internal insertion overlay must not shift or resize any card');
+  await organizer.screenshot({ path: path.join(artifactDirectory, 'internal-between-images-smoke.png') });
+  await organizer.mouse.up();
+  expected.splice(1, 0, expected.shift());
+  await waitForIds(organizer, expected, 'A gap drop must insert at the indicated shared slot');
+  await assertThumbnailSize(organizer, 220, dimensions);
+
+  await resizeOrganizer(application, organizer, 900, 640);
+  await organizer.locator('#lineup').evaluate((grid) => { grid.scrollTop = 0; });
+  const wrapped = await organizer.locator('.image-card').evaluateAll((cards) => {
+    const last = cards[1].getBoundingClientRect(); const next = cards[2].getBoundingClientRect();
+    const grid = document.getElementById('lineup').getBoundingClientRect();
+    if (next.y <= last.y) throw new Error('The internal placement fixture must wrap its rows');
+    return { x: Math.min(last.right + 35, grid.right - 14), y: last.y + 80 };
+  });
+  await holdCardDrag(application, organizer, expected[0], wrapped);
+  await assertInsertionMarker(organizer, expected[2], 2);
+  await organizer.screenshot({ path: path.join(artifactDirectory, 'internal-wrapped-gutter-smoke.png') });
+  await organizer.mouse.up();
+  expected.splice(1, 0, expected.shift());
+  await waitForIds(organizer, expected, 'The blank gutter after a wrapped row must place the dragged card before the next row');
+  const edges = await organizer.locator('#lineup').evaluate((grid) => {
+    const r = grid.getBoundingClientRect();
+    return { bottom: { x: r.x + 25, y: r.bottom - 8 }, top: { x: r.x + 25, y: r.y + 8 } };
+  });
+  await holdCardDrag(application, organizer, expected[0], edges.bottom);
+  await eventually(() => organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), (top) => top > 300,
+    'Holding an internal drag near the bottom must scroll towards later cards');
+  await eventually(() => organizer.locator('#insertion-marker').evaluate((marker) => ({
+    index: Number(marker.dataset.insertionIndex), visible: !marker.hidden,
+  })), (marker) => marker.visible && marker.index >= 4, 'The internal insertion bar must follow rows during edge scrolling');
+  await organizer.mouse.move(edges.top.x, edges.top.y);
+  await organizer.mouse.move(edges.top.x, edges.top.y);
+  await eventually(() => organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), (top) => top === 0,
+    'Holding an internal drag near the top must scroll back');
+  await organizer.mouse.move(edges.bottom.x, edges.bottom.y);
+  await organizer.mouse.move(edges.bottom.x, edges.bottom.y);
+  await eventually(() => organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), (top) => top > 40,
+    'An internal drag must restart edge scrolling');
+  const outside = await organizer.locator('#drop-zone').boundingBox();
+  await organizer.mouse.move(outside.x + 30, outside.y + outside.height / 2);
+  await eventually(() => organizer.locator('#insertion-marker').isVisible(), (visible) => !visible,
+    'Leaving the gallery must hide the internal insertion bar');
+  const stopped = await organizer.locator('#lineup').evaluate((grid) => grid.scrollTop);
+  await organizer.waitForTimeout(180);
+  assert.equal(await organizer.locator('#lineup').evaluate((grid) => grid.scrollTop), stopped,
+    'Leaving the gallery must stop internal drag autoscroll');
+  await organizer.mouse.up();
+  assert.deepEqual(await cardIds(organizer), expected, 'Dropping outside the gallery must leave the order intact');
+  assert.equal(await organizer.locator('.image-card.dragging').count(), 0);
+
+  await organizer.locator('#lineup').evaluate((grid) => { grid.scrollTop = 0; });
+  await holdCardDrag(application, organizer, expected[0], edges.bottom);
+  await eventually(() => organizer.locator('#lineup').evaluate((grid) => grid.scrollTop >= grid.scrollHeight - grid.clientHeight - 1), Boolean,
+    'The held card must be able to reach the final gallery row');
+  const end = await organizer.locator('.image-card').last().evaluate((card) => {
+    const r = card.getBoundingClientRect(); const grid = document.getElementById('lineup').getBoundingClientRect();
+    return { x: Math.min(r.right + 30, grid.right - 14), y: Math.min(r.y + 80, grid.bottom - 50) };
+  });
+  await organizer.mouse.move(end.x, end.y);
+  await organizer.mouse.move(end.x, end.y);
+  await assertInsertionMarker(organizer, null, expected.length);
+  await organizer.mouse.up();
+  expected.push(expected.shift());
+  await waitForIds(organizer, expected, 'Dropping after the final wrapped card must move the source to the end');
+  assert.equal(await organizer.locator('#insertion-marker').isVisible(), false);
+  await assertThumbnailSize(organizer, 220, dimensions);
+  return expected;
 }
 
 async function verifyGalleryInsertion(userDataDirectory, paths, unsupportedPath) {
@@ -454,10 +585,13 @@ async function verifyGalleryInsertion(userDataDirectory, paths, unsupportedPath)
     await waitForIds(organizer, expected, 'A positioned drop must survive an immediate close and reopen');
     await assertThumbnailSize(organizer, 220, dimensions);
     assert.equal(await organizer.locator('#insertion-marker').isVisible(), false);
-    await organizer.locator('.image-card').nth(1).dragTo(organizer.locator('.image-card').nth(0));
-    [expected[0], expected[1]] = [expected[1], expected[0]];
-    await waitForIds(organizer, expected, 'Internal card dragging must still reorder normally after file insertion');
-    assert.equal(await organizer.locator('#insertion-marker').isVisible(), false, 'Internal dragging must not leave a file-insertion marker');
+    expected = await verifyInternalGalleryReorder(application, organizer, expected, dimensions);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await waitForIds(organizer, expected, 'Internal insertion moves must persist after an immediate normal close');
+    await assertThumbnailSize(organizer, 220, dimensions);
+    assert.equal(await organizer.locator('#insertion-marker').isVisible(), false);
     const player = await openPlayer(application, organizer);
     await player.keyboard.press('Space');
     const playback = await player.evaluate(() => window.slideshow.getPlayback());
@@ -745,7 +879,9 @@ async function main() {
       'An empty selection must not open playback',
     );
 
-    await organizer.locator('.image-card').nth(3).dragTo(organizer.locator('.image-card').nth(0));
+    await organizer.locator('.image-card').nth(3).dragTo(organizer.locator('.image-card').nth(0), {
+      sourcePosition: { x: 55, y: 80 }, targetPosition: { x: 55, y: 80 },
+    });
     assert.deepEqual(await cardIds(organizer), [secondaryId, ...importedIds.slice(0, 3)], 'Internal dragging must reorder rather than import images');
     await organizer.locator('#reset-order').click();
     const naturalIds = [primaryIds[0], secondaryId, primaryIds[1], primaryIds[2]];
@@ -965,7 +1101,7 @@ async function main() {
     await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: native file input/positioned external drops/vertical marker/edge autoscroll, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

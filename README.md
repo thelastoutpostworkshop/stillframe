@@ -4,14 +4,14 @@ A Windows Electron app for arranging images and playing them fullscreen.
 
 ## Run the app
 
-Run `dist/Stillframe-1.3.0-x64-portable.exe` to open the app without installation.
+Run `dist/Stillframe-1.3.1-x64-portable.exe` to open the app without installation.
 
 The Windows x64 portable build is unsigned.
 
 ## Use it
 
 1. Drag image files from Windows Explorer into the gallery. A vertical bar between images shows where they will be inserted. You can add images from multiple folders, or click **Add images** to select individual files.
-2. Drag image cards into the order you want, or use each card's left/right buttons.
+2. Drag image cards into the order you want; the same vertical bar shows where the card will move. You can also use each card's left/right buttons.
 3. Set **Time per image** in seconds. Values from 1 to 3,600 are accepted, including decimals.
 4. Choose whether to **Repeat slideshow**.
 5. Click **Launch slideshow**.
@@ -24,7 +24,7 @@ During playback, **Space** pauses/resumes, **Left/Right** changes images, and **
 
 The app displays images in their original proportions against a black background. Playback opens on the display containing the organizer and keeps that display awake until you exit.
 
-Supported formats: JPG/JPEG, PNG, WebP, GIF, BMP, and AVIF. Files dropped into the gallery are inserted at the vertical bar in the order received. Drop near the gallery's top or bottom edge to scroll while dragging. **Add images** and the top drop area append new images to the end. Dropping a folder does not import its contents. Duplicate files are skipped; files with the same name in different folders are separate images.
+Supported formats: JPG/JPEG, PNG, WebP, GIF, BMP, and AVIF. Files dropped into the gallery are inserted at the vertical bar in the order received. Hold new files or an existing card near the gallery's top or bottom edge to scroll while dragging. **Add images** and the top drop area append new images to the end. Dropping a folder does not import its contents. Duplicate files are skipped; files with the same name in different folders are separate images.
 
 Your image paths, chosen order, exclusions, thumbnail size, duration, and repeat setting are saved locally and restored on the next launch. Existing saved folder collections are migrated automatically.
 

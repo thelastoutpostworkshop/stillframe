@@ -29,9 +29,9 @@
   let importQueue = Promise.resolve();
   let pendingImports = 0;
   let externalDragDepth = 0;
-  let externalInsertion = null;
-  let externalDragPointer = null;
-  let externalScrollFrame = null;
+  let dragInsertion = null;
+  let dragPointer = null;
+  let dragScrollFrame = null;
   let initializationPromise = Promise.resolve();
 
   const api = window.slideshow;
@@ -126,7 +126,7 @@
       card.querySelector('[data-action="earlier"]').disabled = loading || index === 0;
       card.querySelector('[data-action="later"]').disabled = loading || index === orderedIds.length - 1;
     });
-    if (loading) hideInsertionMarker();
+    if (loading) clearDrag();
     renderStates();
     refreshSummary();
   }
@@ -308,28 +308,13 @@
       card.append(preview, details);
       card.addEventListener("dragstart", (event) => {
         if (isLoading || event.target.closest("button")) { event.preventDefault(); return; }
-        clearExternalDrag();
+        clearDrag();
         draggedId = id;
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData("text/plain", id);
-        requestAnimationFrame(() => card.classList.add("dragging"));
+        requestAnimationFrame(() => { if (draggedId === id && card.isConnected) card.classList.add("dragging"); });
       });
-      card.addEventListener("dragover", (event) => {
-        if (!draggedId || draggedId === id) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-        card.classList.add("drag-over");
-      });
-      card.addEventListener("dragleave", (event) => { if (!card.contains(event.relatedTarget)) card.classList.remove("drag-over"); });
-      card.addEventListener("drop", (event) => {
-        event.preventDefault();
-        card.classList.remove("drag-over");
-        if (draggedId) moveImage(draggedId, orderedIds.indexOf(id));
-      });
-      card.addEventListener("dragend", () => {
-        draggedId = null;
-        controls.lineup.querySelectorAll(".dragging, .drag-over").forEach((item) => item.classList.remove("dragging", "drag-over"));
-      });
+      card.addEventListener("dragend", clearDrag);
       fragment.append(card);
     });
     controls.lineup.replaceChildren(fragment);
@@ -380,7 +365,7 @@
   }
 
   function hideInsertionMarker() {
-    externalInsertion = null;
+    dragInsertion = null;
     controls.insertionMarker.hidden = true;
     delete controls.insertionMarker.dataset.beforeId;
     delete controls.insertionMarker.dataset.insertionIndex;
@@ -432,7 +417,7 @@
   function updateInsertionMarker(x, y) {
     const insertion = insertionAtPointer(x, y);
     if (!insertion) { hideInsertionMarker(); return; }
-    externalInsertion = insertion;
+    dragInsertion = insertion;
     const marker = controls.insertionMarker;
     const collection = controls.lineup.closest(".collection");
     const bounds = collection.getBoundingClientRect();
@@ -444,10 +429,10 @@
     marker.hidden = insertion.bottom - insertion.top < 8;
   }
 
-  function externalScrollAmount() {
-    if (!externalDragPointer || isLoading || controls.lineup.hidden) return 0;
+  function dragScrollAmount() {
+    if (!dragPointer || isLoading || controls.lineup.hidden) return 0;
     const bounds = controls.lineup.getBoundingClientRect();
-    const { x, y } = externalDragPointer;
+    const { x, y } = dragPointer;
     if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return 0;
     const edge = Math.min(44, bounds.height / 4);
     if (y < bounds.top + edge) return -Math.ceil(14 * (bounds.top + edge - y) / edge);
@@ -455,29 +440,35 @@
     return 0;
   }
 
-  function autoScrollExternalDrag() {
-    externalScrollFrame = null;
-    const amount = externalScrollAmount();
+  function autoScrollDrag() {
+    dragScrollFrame = null;
+    const amount = dragScrollAmount();
     if (!amount) return;
     const previous = controls.lineup.scrollTop;
     controls.lineup.scrollTop += amount;
     if (controls.lineup.scrollTop === previous) return;
-    updateInsertionMarker(externalDragPointer.x, externalDragPointer.y);
-    externalScrollFrame = requestAnimationFrame(autoScrollExternalDrag);
+    updateInsertionMarker(dragPointer.x, dragPointer.y);
+    dragScrollFrame = requestAnimationFrame(autoScrollDrag);
   }
 
-  function updateExternalDrag(event) {
-    externalDragPointer = { x: event.clientX, y: event.clientY };
+  function updateDragPosition(event) {
+    dragPointer = { x: event.clientX, y: event.clientY };
     updateInsertionMarker(event.clientX, event.clientY);
-    if (externalScrollFrame === null && externalScrollAmount()) externalScrollFrame = requestAnimationFrame(autoScrollExternalDrag);
+    if (dragScrollFrame === null && dragScrollAmount()) dragScrollFrame = requestAnimationFrame(autoScrollDrag);
   }
 
-  function clearExternalDrag() {
-    externalDragDepth = 0;
-    externalDragPointer = null;
-    if (externalScrollFrame !== null) cancelAnimationFrame(externalScrollFrame);
-    externalScrollFrame = null;
+  function clearDragPosition() {
+    dragPointer = null;
+    if (dragScrollFrame !== null) cancelAnimationFrame(dragScrollFrame);
+    dragScrollFrame = null;
     hideInsertionMarker();
+  }
+
+  function clearDrag() {
+    draggedId = null;
+    externalDragDepth = 0;
+    clearDragPosition();
+    controls.lineup.querySelectorAll(".dragging").forEach((card) => card.classList.remove("dragging"));
     controls.dropZone.classList.remove("is-dragging-over");
     document.body.classList.remove("receiving-files");
   }
@@ -502,38 +493,69 @@
     addFiles(files);
   });
   document.addEventListener("dragenter", (event) => {
+    if (draggedId) {
+      updateDragPosition(event);
+      if (dragInsertion) event.preventDefault();
+      return;
+    }
     if (!isFileDrag(event)) return;
     event.preventDefault();
     externalDragDepth += 1;
     controls.dropZone.classList.add("is-dragging-over");
     document.body.classList.add("receiving-files");
-    updateExternalDrag(event);
+    updateDragPosition(event);
   });
   document.addEventListener("dragover", (event) => {
+    if (draggedId) {
+      updateDragPosition(event);
+      event.dataTransfer.dropEffect = dragInsertion ? "move" : "none";
+      if (dragInsertion) event.preventDefault();
+      return;
+    }
     if (!isFileDrag(event)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "copy";
     controls.dropZone.classList.add("is-dragging-over");
     document.body.classList.add("receiving-files");
-    updateExternalDrag(event);
+    updateDragPosition(event);
   });
   document.addEventListener("dragleave", (event) => {
+    if (draggedId) {
+      if ((!event.relatedTarget && (event.target === document || event.target === document.documentElement || event.target === document.body))
+        || (event.relatedTarget && !controls.lineup.contains(event.relatedTarget))
+        || !insertionAtPointer(event.clientX, event.clientY)) clearDragPosition();
+      return;
+    }
     if (!isFileDrag(event) && !externalDragDepth) return;
     externalDragDepth = Math.max(0, externalDragDepth - 1);
-    if (!externalDragDepth || (!event.relatedTarget && (event.target === document.documentElement || event.target === document.body))) clearExternalDrag();
+    if (!externalDragDepth || (!event.relatedTarget && (event.target === document.documentElement || event.target === document.body))) clearDrag();
   });
   document.addEventListener("drop", (event) => {
     event.preventDefault();
+    if (draggedId) {
+      updateInsertionMarker(event.clientX, event.clientY);
+      const id = draggedId;
+      const from = orderedIds.indexOf(id);
+      const targetIndex = dragInsertion ? dragInsertion.index - (from < dragInsertion.index ? 1 : 0) : -1;
+      // Replacing the cards may detach the native drag source before dragend fires.
+      clearDrag();
+      event.stopPropagation();
+      moveImage(id, targetIndex);
+      return;
+    }
     const hasFiles = isFileDrag(event);
     if (hasFiles) updateInsertionMarker(event.clientX, event.clientY);
-    const placement = hasFiles && externalInsertion ? { beforeId: externalInsertion.beforeId } : undefined;
-    clearExternalDrag();
+    const placement = hasFiles && dragInsertion ? { beforeId: dragInsertion.beforeId } : undefined;
+    clearDrag();
     if (!hasFiles) return;
     event.stopPropagation();
     addFiles(Array.from(event.dataTransfer.files || []), placement);
   }, true);
-  document.addEventListener("dragend", clearExternalDrag);
-  window.addEventListener("blur", clearExternalDrag);
+  document.addEventListener("dragend", clearDrag);
+  window.addEventListener("blur", clearDrag);
+  controls.lineup.addEventListener("scroll", () => {
+    if (dragPointer) updateInsertionMarker(dragPointer.x, dragPointer.y);
+  });
   controls.launch.addEventListener("click", launch);
   controls.dismiss.addEventListener("click", () => { controls.alert.hidden = true; });
   controls.reset.addEventListener("click", () => {
