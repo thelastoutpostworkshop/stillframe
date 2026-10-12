@@ -4,7 +4,7 @@ A Windows Electron app for arranging images and playing them fullscreen.
 
 ## Run the app
 
-Run `dist/Stillframe-1.3.1-x64-portable.exe` to open the app without installation.
+Run `dist/Stillframe-1.4.0-x64-portable.exe` to open the app without installation.
 
 The Windows x64 portable build is unsigned.
 
@@ -27,6 +27,10 @@ The app displays images in their original proportions against a black background
 Supported formats: JPG/JPEG, PNG, WebP, GIF, BMP, and AVIF. Files dropped into the gallery are inserted at the vertical bar in the order received. Hold new files or an existing card near the gallery's top or bottom edge to scroll while dragging. **Add images** and the top drop area append new images to the end. Dropping a folder does not import its contents. Duplicate files are skipped; files with the same name in different folders are separate images.
 
 Your image paths, chosen order, exclusions, thumbnail size, duration, and repeat setting are saved locally and restored on the next launch. Existing saved folder collections are migrated automatically.
+
+Use **Saved sequences** to keep multiple named slideshows. **Save sequence** stores the selected images in their chosen order, time per image, repeat setting, and thumbnail size. Choose a saved sequence and use **Load saved** to continue editing it, or **Play saved** to load it and start fullscreen playback. **Update selected** replaces that saved sequence with the current images and settings; later edits otherwise leave it unchanged. **Delete** removes only the saved sequence.
+
+Saved sequences remain on this computer across app restarts and reference your original files. Keep those files at their original locations. Loading skips unavailable images and reports how many are missing; the saved sequence keeps its references so restoring those files makes them available again. If none of its images are available, the current collection stays open.
 
 Previews display the original image files scaled to fit the cards. The app does not generate, write, or store thumbnail image files, and never renames, moves, modifies, or deletes your original images. Only slideshow settings and references to the original files are saved. Removing a card excludes it from playback. Drop an excluded image again to add it back, or use **Reset order** to restore all imported images in natural filename order (`image 2` before `image 10`).
 

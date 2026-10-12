@@ -608,6 +608,250 @@ async function verifyGalleryInsertion(userDataDirectory, paths, unsupportedPath)
   }
 }
 
+async function verifySavedSequences(userDataDirectory, filePaths) {
+  const ids = filePaths.map((file) => crypto.createHash('sha256').update(process.platform === 'win32'
+    ? path.resolve(file).toLowerCase() : path.resolve(file)).digest('hex'));
+  const cataloguePath = path.join(userDataDirectory, 'saved-sequences.json');
+  let application;
+  let organizer;
+  const missingFiles = new Map();
+  async function list() { return organizer.evaluate(() => window.slideshow.listSequences()); }
+  async function waitForCatalogue(count) {
+    return eventually(list, (items) => items.length === count, 'The named sequence catalogue must finish saving');
+  }
+  async function select(sequence) {
+    await eventually(() => organizer.locator('#sequence-select option').evaluateAll((options) => options.map((option) => option.value)),
+      (values) => values.includes(sequence.id), 'The saved sequence must appear in the native selection control');
+    await organizer.locator('#sequence-select').selectOption(sequence.id);
+  }
+  async function preferences(duration, loop, size) {
+    await organizer.locator('#duration').fill(String(duration));
+    await organizer.locator('#loop').setChecked(loop);
+    await setThumbnailSize(organizer, size);
+  }
+  async function assertActive(order, settings) {
+    await waitForIds(organizer, order, 'Loading a named snapshot must restore its selected image order');
+    await eventually(() => organizer.evaluate(() => ({
+      durationSeconds: Number(document.getElementById('duration').value),
+      loop: document.getElementById('loop').checked,
+      thumbnailSize: Number(document.getElementById('thumbnail-size').value),
+    })), (value) => Object.entries(settings).every(([key, expected]) => value[key] === expected),
+    'The named snapshot must finish applying its playback and thumbnail preferences');
+    assert.equal(await organizer.locator('#duration').inputValue(), String(settings.durationSeconds));
+    assert.equal(await organizer.locator('#loop').isChecked(), settings.loop);
+    await assertThumbnailSize(organizer, settings.thumbnailSize);
+  }
+  async function delaySequenceCall(channel = 'slideshow:save-sequence') {
+    // Delay only this disposable app's next call to expose a close/save race.
+    await application.evaluate(({ ipcMain }, channel) => {
+      const handler = ipcMain._invokeHandlers.get(channel);
+      if (typeof handler !== 'function') throw new Error('The named sequence handler is unavailable');
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (...args) => {
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, handler);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return handler(...args);
+      });
+    }, channel);
+  }
+  async function save(name, immediateClose = false) {
+    await organizer.locator('#save-sequence').click();
+    await organizer.locator('#sequence-save-dialog').waitFor({ state: 'visible' });
+    await organizer.locator('#sequence-name').fill(name);
+    if (immediateClose) await delaySequenceCall();
+    await organizer.locator('#sequence-save-confirm').click();
+    if (immediateClose) {
+      await closeOrganizerNormally(application, organizer);
+      application = undefined;
+      ({ application, organizer } = await launchApplication(userDataDirectory));
+      await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'Saved-sequence restart must finish restoring');
+    } else {
+      await organizer.locator('#sequence-save-dialog').waitFor({ state: 'hidden' });
+    }
+  }
+  async function makeMissing(file) {
+    const moved = file + '.sequence-smoke-unavailable';
+    await fs.rename(file, moved);
+    missingFiles.set(file, moved);
+  }
+  async function repairFiles() {
+    for (const [file, moved] of missingFiles) {
+      await fs.rename(moved, file);
+      missingFiles.delete(file);
+    }
+  }
+  try {
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'The saved-sequence fixture must initialize');
+    assert.deepEqual(await list(), []);
+    assert.equal(await organizer.locator('#save-sequence').isDisabled(), true, 'An empty lineup cannot become a saved sequence');
+    await organizer.locator('#image-files').setInputFiles(filePaths);
+    await waitForIds(organizer, ids, 'Sequence fixtures must import in the chosen native-input order');
+    await organizer.locator(`.image-card[data-image-id="${ids[2]}"] [data-action="earlier"]`).click();
+    await organizer.locator(`.image-card[data-image-id="${ids[2]}"] [data-action="earlier"]`).click();
+    const firstOrder = [ids[2], ids[0], ids[1]];
+    const firstSettings = { durationSeconds: 2.25, loop: false, thumbnailSize: 225 };
+    await preferences(firstSettings.durationSeconds, firstSettings.loop, firstSettings.thumbnailSize);
+    await save('Morning #1 — café', true);
+    const [first] = await waitForCatalogue(1);
+    assert.equal(first.name, 'Morning #1 — café');
+    assert.equal(first.imageCount, 3);
+    for (const [key, value] of Object.entries(firstSettings)) assert.equal(first[key], value);
+    assert.ok(Number.isFinite(Date.parse(first.createdAt)) && Number.isFinite(Date.parse(first.updatedAt)));
+    await assertActive(firstOrder, firstSettings);
+    const firstStored = JSON.parse(await fs.readFile(cataloguePath, 'utf8')).sequences.find((item) => item.id === first.id);
+    assert.deepEqual(firstStored.filePaths, [filePaths[2], filePaths[0], filePaths[1]], 'A named sequence must snapshot only selected originals in playback order');
+
+    await organizer.locator(`.image-card[data-image-id="${ids[0]}"]`).getByRole('button', { name: /^Remove / }).click();
+    await organizer.locator(`.image-card[data-image-id="${ids[1]}"] [data-action="earlier"]`).click();
+    const secondOrder = [ids[1], ids[2]];
+    const secondSettings = { durationSeconds: 1.5, loop: true, thumbnailSize: 275 };
+    await preferences(secondSettings.durationSeconds, secondSettings.loop, secondSettings.thumbnailSize);
+    await save('Evening');
+    let second = (await waitForCatalogue(2)).find((item) => item.id !== first.id);
+    assert.equal(second.name, 'Evening');
+    assert.equal(second.imageCount, 2);
+    for (const [key, value] of Object.entries(secondSettings)) assert.equal(second[key], value);
+    assert.deepEqual((await list()).find((item) => item.id === first.id), first, 'Saving a second sequence must leave the first snapshot unchanged');
+
+    // Current edits remain independent until Update is explicitly invoked.
+    const immutableCatalogue = await fs.readFile(cataloguePath, 'utf8');
+    await organizer.locator(`.image-card[data-image-id="${ids[2]}"] [data-action="earlier"]`).click();
+    const updatedOrder = [ids[2], ids[1]];
+    const updatedSettings = { durationSeconds: 2.75, loop: false, thumbnailSize: 287 };
+    await preferences(updatedSettings.durationSeconds, updatedSettings.loop, updatedSettings.thumbnailSize);
+    await list(); // Wait for already received autosaves without altering the active library.
+    assert.equal(await fs.readFile(cataloguePath, 'utf8'), immutableCatalogue, 'Editing the active lineup must never overwrite named snapshots');
+    await organizer.locator('#save-sequence').click();
+    await organizer.locator('#sequence-name').fill(first.name);
+    await organizer.locator('#sequence-save-confirm').click();
+    await eventually(() => organizer.locator('#sequence-name-error').textContent(),
+      (message) => /already|exists|unique|different/i.test(message), 'A duplicate sequence name must produce readable validation');
+    assert.doesNotMatch(await organizer.locator('#sequence-name-error').textContent(), /Error invoking remote method|slideshow:/i,
+      'Sequence validation must show the useful message without internal IPC details');
+    assert.doesNotMatch(await organizer.locator('#sequence-status').textContent(), /Error invoking remote method|slideshow:/i,
+      'Sequence status must use the same friendly validation message');
+    assert.equal(await organizer.locator('#sequence-save-dialog').isVisible(), true);
+    assert.equal((await list()).length, 2, 'Duplicate-name validation must not create another snapshot');
+    await organizer.screenshot({ path: path.join(artifactDirectory, 'saved-sequence-dialog-smoke.png') });
+    await organizer.locator('#sequence-save-cancel').click();
+    await select(second);
+    await delaySequenceCall();
+    await organizer.locator('#update-sequence').click();
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'An explicit update must survive immediate close');
+    const restarted = await waitForCatalogue(2);
+    assert.deepEqual(restarted.find((item) => item.id === first.id), first);
+    second = restarted.find((item) => item.id === second.id);
+    assert.equal(second.createdAt, JSON.parse(immutableCatalogue).sequences.find((item) => item.id === second.id).createdAt,
+      'Update must keep the saved sequence identity and creation timestamp');
+    assert.ok(Date.parse(second.updatedAt) > Date.parse(JSON.parse(immutableCatalogue).sequences.find((item) => item.id === second.id).updatedAt),
+      'An explicit update must refresh the modification timestamp');
+    for (const [key, value] of Object.entries(updatedSettings)) assert.equal(second[key], value);
+    assert.deepEqual(JSON.parse(await fs.readFile(cataloguePath, 'utf8')).sequences.find((item) => item.id === second.id).filePaths,
+      [filePaths[2], filePaths[1]], 'Explicit Update must snapshot the edited order and exclusions');
+    await assertActive(updatedOrder, updatedSettings);
+
+    await select(first);
+    await organizer.locator('#load-sequence').click();
+    await assertActive(firstOrder, firstSettings);
+    await select(second);
+    const created = application.waitForEvent('window');
+    await organizer.locator('#play-sequence').click();
+    const player = await created;
+    await player.waitForLoadState('domcontentloaded');
+    await eventually(() => player.locator('#slide-image').evaluate((image) => image.complete && image.naturalWidth > 0), Boolean,
+      'Play saved must decode the snapshot original');
+    await player.keyboard.press('Space');
+    const playback = await player.evaluate(() => window.slideshow.getPlayback());
+    assert.deepEqual(playback.images.map((image) => image.id), updatedOrder, 'Play saved must use the selected snapshot instead of the previously active lineup');
+    assert.equal(playback.durationSeconds, updatedSettings.durationSeconds);
+    assert.equal(playback.loop, updatedSettings.loop);
+    const playerAccess = await player.evaluate(async ({ savedId, options }) => Promise.all([
+      () => window.slideshow.listSequences(), () => window.slideshow.loadSequence(savedId),
+      () => window.slideshow.deleteSequence(savedId),
+      () => window.slideshow.saveSequence({ name: 'Player must not save', options }),
+    ].map(async (operation) => {
+      try { await operation(); return { rejected: false }; }
+      catch (error) { return { rejected: true, message: error.message }; }
+    })), { savedId: first.id, options: { orderedIds: updatedOrder, ...updatedSettings } });
+    assert.ok(playerAccess.every((result) => result.rejected), 'The slideshow window must not access or mutate the organizer saved-sequence catalogue');
+    assert.equal((await list()).length, 2);
+    await escapePlayer(player, application);
+    await assertActive(updatedOrder, updatedSettings);
+    await organizer.screenshot({ path: path.join(artifactDirectory, 'saved-sequences-smoke.png') });
+    // Closing while Play saved loads must finish persistence without opening a new window.
+    await delaySequenceCall('slideshow:load-sequence');
+    let openedWhileClosing = false;
+    application.on('window', () => { openedWhileClosing = true; });
+    await organizer.locator('#play-sequence').click();
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    assert.equal(openedWhileClosing, false, 'An in-flight Play saved operation must not open a slideshow after the user closes the organizer');
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await assertActive(updatedOrder, updatedSettings);
+    assert.equal((await list()).length, 2);
+    await select(second);
+    await organizer.locator('#delete-sequence').click();
+    await organizer.locator('#sequence-delete-dialog').waitFor({ state: 'visible' });
+    await organizer.locator('#sequence-delete-cancel').click();
+    assert.equal((await list()).length, 2, 'Cancelling deletion must retain the snapshot');
+    await organizer.locator('#delete-sequence').click();
+    await organizer.locator('#sequence-delete-confirm').click();
+    const remaining = await waitForCatalogue(1);
+    assert.deepEqual(remaining, [first]);
+    await assertActive(updatedOrder, updatedSettings);
+
+    await select(first);
+    const repairableCatalogue = await fs.readFile(cataloguePath, 'utf8');
+    await makeMissing(filePaths[0]);
+    await organizer.locator('#load-sequence').click();
+    await assertActive([ids[2], ids[1]], firstSettings);
+    await eventually(() => organizer.locator('#sequence-status').textContent(),
+      (message) => /missing|unavailable|could not|not available/i.test(message), 'Partial missing originals must show a repairable warning');
+    assert.equal(await fs.readFile(cataloguePath, 'utf8'), repairableCatalogue, 'A partial load must retain the entire saved snapshot for later repair');
+    await makeMissing(filePaths[1]);
+    await makeMissing(filePaths[2]);
+    const currentBeforeFailedLoad = await fs.readFile(path.join(userDataDirectory, 'slideshow-session.json'), 'utf8');
+    if (await organizer.locator('#alert').isVisible()) await organizer.locator('#dismiss-alert').click();
+    await organizer.locator('#load-sequence').click();
+    await eventually(() => organizer.locator('#alert').evaluate((alert) => ({ message: alert.textContent, visible: !alert.hidden })),
+      (alert) => alert.visible && /missing|unavailable|could not|not available|no.*image/i.test(alert.message), 'An all-missing sequence must report a readable error');
+    assert.doesNotMatch(await organizer.locator('#alert').textContent(), /Error invoking remote method|slideshow:/i,
+      'Missing-original recovery must show the useful message without internal IPC details');
+    assert.doesNotMatch(await organizer.locator('#sequence-status').textContent(), /Error invoking remote method|slideshow:/i,
+      'Missing-original status must use the same friendly recovery message');
+    await assertActive([ids[2], ids[1]], firstSettings);
+    assert.equal(await fs.readFile(path.join(userDataDirectory, 'slideshow-session.json'), 'utf8'), currentBeforeFailedLoad,
+      'An all-missing load must preserve the active autosession');
+    assert.equal(await fs.readFile(cataloguePath, 'utf8'), repairableCatalogue);
+    await repairFiles();
+    await organizer.locator('#load-sequence').click();
+    await assertActive(firstOrder, firstSettings);
+    assert.equal(await fs.readFile(cataloguePath, 'utf8'), repairableCatalogue, 'Restoring originals must recover the complete saved order without rewriting its snapshot');
+    await organizer.locator('#delete-sequence').click();
+    await organizer.locator('#sequence-delete-confirm').click();
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await eventually(() => organizer.locator('#thumbnail-size').isEnabled(), Boolean, 'Deletion restart must restore the active lineup');
+    assert.deepEqual(await list(), [], 'Deleting the final named sequence must persist across restart');
+    await assertActive(firstOrder, firstSettings);
+    await closeOrganizerNormally(application, organizer);
+    application = undefined;
+    await assertNoThumbnails(userDataDirectory);
+  } catch (error) {
+    if (organizer && !organizer.isClosed()) await organizer.screenshot({ path: path.join(artifactDirectory, 'saved-sequences-smoke-failure.png') }).catch(() => {});
+    throw error;
+  } finally {
+    await repairFiles();
+    if (application) await application.close().catch(() => {});
+  }
+}
+
 async function assertRestoreDisablesSize(application, organizer, savedSize) {
   // Delay only the isolated test app's restore reply so this cannot depend on disk speed.
   await application.evaluate(({ ipcMain }) => {
@@ -777,6 +1021,7 @@ async function main() {
   const legacyUserDataDirectory = path.join(temporaryDirectory, 'legacy-user-data');
   const unavailableUserDataDirectory = path.join(temporaryDirectory, 'unavailable-user-data');
   const placementUserDataDirectory = path.join(temporaryDirectory, 'placement-user-data');
+  const sequenceUserDataDirectory = path.join(temporaryDirectory, 'sequence-user-data');
   let application;
   let organizer;
   try {
@@ -1028,6 +1273,7 @@ async function main() {
     await verifyWindowPersistence(userDataDirectory);
     await assertNoThumbnails(userDataDirectory);
     await verifyGalleryInsertion(placementUserDataDirectory, placementPaths, unsupportedPath);
+    await verifySavedSequences(sequenceUserDataDirectory, placementPaths.slice(0, 3));
 
     // Existing folder sessions migrate once without reintroducing excluded files.
     await fs.mkdir(legacyUserDataDirectory);
@@ -1101,7 +1347,7 @@ async function main() {
     await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: named sequence snapshots/save/update/delete/load/directPlay/duplicate validation/close durability/missing-original repair/player authorization; native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

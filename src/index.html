@@ -43,6 +43,20 @@
           <p id="duration-error" class="field-error" hidden>Enter a number from 1 to 3,600.</p>
           <label class="toggle-row" for="loop"><span><strong>Repeat slideshow</strong><span>Start again after the last image</span></span><span class="toggle"><input id="loop" type="checkbox" checked /><span class="toggle-track"></span></span></label>
         </section>
+        <section class="sidebar-section saved-sequences" aria-labelledby="sequences-title">
+          <div class="section-label"><span class="step-number">03</span><h2 id="sequences-title">Saved sequences</h2></div>
+          <button id="save-sequence" class="button sidebar-button" type="button" disabled>Save sequence</button>
+          <label class="sr-only" for="sequence-select">Saved sequence</label>
+          <select id="sequence-select" class="sequence-select" aria-describedby="sequence-info" disabled><option value="">Loading saved sequences…</option></select>
+          <p id="sequence-info" class="sequence-info">Save your image order and settings for later.</p>
+          <div class="sequence-actions">
+            <button id="load-sequence" class="button sidebar-button" type="button" disabled>Load saved</button>
+            <button id="play-sequence" class="button sidebar-button sequence-play" type="button" disabled><svg class="icon"><use href="#icon-play" /></svg>Play saved</button>
+            <button id="update-sequence" class="sequence-text-button" type="button" disabled>Update selected</button>
+            <button id="delete-sequence" class="sequence-text-button" type="button" disabled>Delete</button>
+          </div>
+          <p id="sequence-status" class="sequence-status" role="status" hidden></p>
+        </section>
       </aside>
       <main class="main-content">
         <header class="topbar"><span class="workspace-label"><svg class="icon"><use href="#icon-image" /></svg>Slideshow workspace</span><span id="save-status" class="save-status" role="status"><span class="status-dot"></span>Ready when you are</span></header>
@@ -71,6 +85,21 @@
         </div>
       </main>
     </div>
+    <dialog id="sequence-save-dialog" class="sequence-dialog" aria-labelledby="sequence-save-title">
+      <form id="sequence-save-form" novalidate>
+        <h2 id="sequence-save-title">Save sequence</h2>
+        <p>Keep this image order and slideshow settings for later.</p>
+        <label for="sequence-name">Sequence name</label>
+        <input id="sequence-name" name="name" type="text" maxlength="80" required autocomplete="off" aria-describedby="sequence-name-error" />
+        <p id="sequence-name-error" class="dialog-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button id="sequence-save-cancel" class="button subtle-button" type="button">Cancel</button><button id="sequence-save-confirm" class="button dialog-primary" type="submit">Save sequence</button></div>
+      </form>
+    </dialog>
+    <dialog id="sequence-delete-dialog" class="sequence-dialog" aria-labelledby="sequence-delete-title">
+      <h2 id="sequence-delete-title">Delete saved sequence?</h2>
+      <p>Delete <strong id="sequence-delete-name"></strong>? Your original images stay untouched.</p>
+      <div class="dialog-actions"><button id="sequence-delete-cancel" class="button subtle-button" type="button">Cancel</button><button id="sequence-delete-confirm" class="button dialog-danger" type="button">Delete sequence</button></div>
+    </dialog>
     <div id="announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   </body>
 </html>

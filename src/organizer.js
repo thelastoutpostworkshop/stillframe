@@ -11,6 +11,13 @@
     hint: $("collection-hint"), count: $("image-count"), reset: $("reset-order"), launch: $("launch"),
     runtime: $("runtime-summary"), alert: $("alert"), alertMessage: $("alert-message"), dismiss: $("dismiss-alert"),
     status: $("save-status"), announcer: $("announcer"),
+    sequenceSelect: $("sequence-select"), sequenceInfo: $("sequence-info"), sequenceStatus: $("sequence-status"),
+    saveSequence: $("save-sequence"), loadSequence: $("load-sequence"), playSequence: $("play-sequence"),
+    updateSequence: $("update-sequence"), deleteSequence: $("delete-sequence"),
+    saveDialog: $("sequence-save-dialog"), saveForm: $("sequence-save-form"), sequenceName: $("sequence-name"),
+    nameError: $("sequence-name-error"), saveConfirm: $("sequence-save-confirm"), saveCancel: $("sequence-save-cancel"),
+    deleteDialog: $("sequence-delete-dialog"), deleteName: $("sequence-delete-name"),
+    deleteConfirm: $("sequence-delete-confirm"), deleteCancel: $("sequence-delete-cancel"),
   };
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   let library = null;
@@ -27,7 +34,14 @@
   let closingAllowed = false;
   let closeInProgress = false;
   let importQueue = Promise.resolve();
+  let workspaceQueue = Promise.resolve();
   let pendingImports = 0;
+  let sequenceQueue = Promise.resolve();
+  let pendingSequenceOperations = 0;
+  let sequences = [];
+  let sequencesLoading = true;
+  let initialized = false;
+  let deletingSequenceId = null;
   let externalDragDepth = 0;
   let dragInsertion = null;
   let dragPointer = null;
@@ -35,6 +49,54 @@
   let initializationPromise = Promise.resolve();
 
   const api = window.slideshow;
+
+  function sequenceModalOpen() {
+    return controls.saveDialog.open || controls.deleteDialog.open;
+  }
+
+  function editingBlocked() {
+    return isLoading || pendingSequenceOperations > 0 || sequenceModalOpen() || closeInProgress;
+  }
+
+  function preferencesBlocked() {
+    return !initialized || pendingSequenceOperations > 0 || sequenceModalOpen() || closeInProgress;
+  }
+
+  function selectedSequence() {
+    return sequences.find((sequence) => sequence.id === controls.sequenceSelect.value);
+  }
+
+  function refreshInteractions() {
+    const blocked = editingBlocked();
+    controls.addImages.disabled = blocked;
+    controls.browseImages.disabled = blocked;
+    controls.duration.disabled = preferencesBlocked();
+    controls.loop.disabled = preferencesBlocked();
+    controls.thumbnailSize.disabled = preferencesBlocked();
+    controls.dropZone.setAttribute("aria-busy", String(isLoading || pendingSequenceOperations > 0));
+    controls.lineup.querySelectorAll(".image-card").forEach((card, index) => {
+      card.draggable = !blocked;
+      card.querySelector(".remove-image").disabled = blocked;
+      card.querySelector('[data-action="earlier"]').disabled = blocked || index === 0;
+      card.querySelector('[data-action="later"]').disabled = blocked || index === orderedIds.length - 1;
+    });
+    const sequenceBlocked = blocked || isLaunching || sequencesLoading || !api || !initialized;
+    const selected = selectedSequence();
+    const validCurrent = orderedIds.length > 0 && durationValue() !== null;
+    controls.saveSequence.disabled = sequenceBlocked || !validCurrent;
+    controls.sequenceSelect.disabled = sequenceBlocked || !sequences.length;
+    controls.loadSequence.disabled = sequenceBlocked || !selected;
+    controls.playSequence.disabled = sequenceBlocked || !selected;
+    controls.updateSequence.disabled = sequenceBlocked || !selected || !validCurrent;
+    controls.deleteSequence.disabled = sequenceBlocked || !selected;
+    controls.sequenceName.disabled = pendingSequenceOperations > 0;
+    controls.saveConfirm.disabled = pendingSequenceOperations > 0;
+    controls.deleteConfirm.disabled = pendingSequenceOperations > 0;
+    controls.saveCancel.disabled = pendingSequenceOperations > 0;
+    controls.deleteCancel.disabled = pendingSequenceOperations > 0;
+    controls.saveDialog.setAttribute("aria-busy", String(pendingSequenceOperations > 0));
+    controls.deleteDialog.setAttribute("aria-busy", String(pendingSequenceOperations > 0));
+  }
 
   function icon(name) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -53,8 +115,13 @@
     controls.status.append(dot, document.createTextNode(message));
   }
 
+  function errorMessage(error, fallback) {
+    const message = typeof error?.message === "string" && error.message ? error.message : fallback;
+    return message.replace(/^Error invoking remote method '[^']+':\s*(?:[A-Za-z]*Error:\s*)?/, "");
+  }
+
   function showError(error, fallback) {
-    controls.alertMessage.textContent = error instanceof Error && error.message ? error.message : fallback;
+    controls.alertMessage.textContent = errorMessage(error, fallback);
     controls.alert.hidden = false;
   }
 
@@ -107,25 +174,17 @@
     const count = orderedIds.length;
     const duration = durationValue();
     controls.count.textContent = `${count} ${count === 1 ? "image" : "images"}`;
-    controls.reset.disabled = !library || !library.images.length || isLoading;
-    controls.launch.disabled = !count || duration === null || isLoading || isLaunching;
+    controls.reset.disabled = !library || !library.images.length || editingBlocked();
+    controls.launch.disabled = !count || duration === null || editingBlocked() || isLaunching;
     if (!count) controls.runtime.textContent = library?.images.length ? "Add more images or use Reset order to bring your lineup back." : "Add your images to get started.";
     else if (duration === null) controls.runtime.textContent = "Choose a valid time per image to launch.";
     else controls.runtime.textContent = `${count} ${count === 1 ? "image" : "images"} · ${formatDuration(count * duration)} per ${controls.loop.checked ? "loop" : "slideshow"} · Fullscreen`;
     controls.launch.replaceChildren(icon("play"), document.createTextNode(isLaunching ? "Launching…" : "Launch slideshow"));
+    refreshInteractions();
   }
 
   function setLoading(loading) {
     isLoading = loading;
-    controls.addImages.disabled = loading;
-    controls.browseImages.disabled = loading;
-    controls.dropZone.setAttribute("aria-busy", String(loading));
-    controls.lineup.querySelectorAll(".image-card").forEach((card, index) => {
-      card.draggable = !loading;
-      card.querySelector(".remove-image").disabled = loading;
-      card.querySelector('[data-action="earlier"]').disabled = loading || index === 0;
-      card.querySelector('[data-action="later"]').disabled = loading || index === orderedIds.length - 1;
-    });
     if (loading) clearDrag();
     renderStates();
     refreshSummary();
@@ -205,7 +264,7 @@
   }
 
   function moveImage(id, targetIndex, focusDirection) {
-    if (isLoading) return;
+    if (editingBlocked()) return;
     const from = orderedIds.indexOf(id);
     if (from === -1 || targetIndex < 0 || targetIndex >= orderedIds.length || from === targetIndex) return;
     orderedIds.splice(from, 1);
@@ -223,7 +282,7 @@
   }
 
   function removeImage(id) {
-    if (isLoading) return;
+    if (editingBlocked()) return;
     const index = orderedIds.indexOf(id);
     const image = library.images.find((item) => item.id === id);
     orderedIds = orderedIds.filter((value) => value !== id);
@@ -245,7 +304,7 @@
     button.dataset.action = direction;
     button.setAttribute("aria-label", `Move ${image.name} ${direction}`);
     button.title = `Move ${direction}`;
-    button.disabled = isLoading || (earlier ? index === 0 : index === orderedIds.length - 1);
+    button.disabled = editingBlocked() || (earlier ? index === 0 : index === orderedIds.length - 1);
     button.append(icon(earlier ? "left" : "right"));
     button.addEventListener("click", () => moveImage(image.id, index + (earlier ? -1 : 1), direction));
     return button;
@@ -260,7 +319,7 @@
       const card = document.createElement("article");
       card.className = "image-card";
       card.dataset.imageId = id;
-      card.draggable = !isLoading;
+      card.draggable = !editingBlocked();
       card.setAttribute("aria-label", `Image ${index + 1} of ${orderedIds.length}: ${image.name}`);
       const preview = document.createElement("div");
       preview.className = "image-card-preview";
@@ -282,7 +341,7 @@
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "remove-image";
-      remove.disabled = isLoading;
+      remove.disabled = editingBlocked();
       remove.setAttribute("aria-label", `Remove ${image.name} from slideshow`);
       remove.title = "Remove from slideshow (keeps the original file)";
       remove.append(icon("close"));
@@ -307,7 +366,7 @@
       details.append(name, actions);
       card.append(preview, details);
       card.addEventListener("dragstart", (event) => {
-        if (isLoading || event.target.closest("button")) { event.preventDefault(); return; }
+        if (editingBlocked() || event.target.closest("button")) { event.preventDefault(); return; }
         clearDrag();
         draggedId = id;
         event.dataTransfer.effectAllowed = "move";
@@ -321,7 +380,7 @@
   }
 
   function browseImages() {
-    if (!isLoading && !closeInProgress) controls.imageFiles.click();
+    if (!editingBlocked()) controls.imageFiles.click();
   }
 
   function showImportFeedback(addedCount, skippedCount) {
@@ -337,10 +396,10 @@
   }
 
   function addFiles(files, placement) {
-    if (!files.length || !api || closeInProgress) return Promise.resolve();
+    if (!files.length || !api || closeInProgress || pendingSequenceOperations > 0 || sequenceModalOpen()) return Promise.resolve();
     pendingImports += 1;
     setLoading(true);
-    importQueue = importQueue.catch(() => {}).then(async () => {
+    importQueue = workspaceQueue.catch(() => {}).then(async () => {
       await initializationPromise;
       controls.alert.hidden = true;
       controls.feedback.hidden = true;
@@ -357,7 +416,180 @@
         if (pendingImports === 0) setLoading(false);
       }
     });
+    workspaceQueue = importQueue;
     return importQueue;
+  }
+
+  function sequenceOptions() {
+    return { orderedIds: [...orderedIds], durationSeconds: durationValue(), loop: controls.loop.checked, thumbnailSize: thumbnailSizeValue() };
+  }
+
+  function setSequenceStatus(message, kind = "success") {
+    controls.sequenceStatus.textContent = message;
+    controls.sequenceStatus.hidden = !message;
+    controls.sequenceStatus.classList.toggle("is-warning", kind === "warning");
+    controls.sequenceStatus.classList.toggle("is-error", kind === "error");
+    if (message) announce(message);
+  }
+
+  function refreshSequenceInfo() {
+    const sequence = selectedSequence();
+    controls.sequenceInfo.textContent = sequence
+      ? `${sequence.imageCount} ${sequence.imageCount === 1 ? "image" : "images"} · ${formatDuration(sequence.durationSeconds)} each · ${sequence.loop ? "Repeat" : "Play once"}`
+      : "Save your image order and settings for later.";
+    refreshSummary();
+  }
+
+  function renderSavedSequences(preferredId = controls.sequenceSelect.value) {
+    controls.sequenceSelect.replaceChildren();
+    if (!sequences.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = sequencesLoading ? "Loading saved sequences…" : "No saved sequences yet";
+      controls.sequenceSelect.append(option);
+    } else {
+      sequences.sort((a, b) => collator.compare(a.name, b.name)).forEach((sequence) => {
+        const option = document.createElement("option");
+        option.value = sequence.id;
+        option.textContent = sequence.name;
+        controls.sequenceSelect.append(option);
+      });
+      controls.sequenceSelect.value = sequences.some((sequence) => sequence.id === preferredId) ? preferredId : sequences[0].id;
+    }
+    refreshSequenceInfo();
+  }
+
+  async function listSavedSequences() {
+    try {
+      if (!api) return;
+      const saved = await api.listSequences();
+      if (!Array.isArray(saved)) throw new Error("Saved sequences could not be listed.");
+      sequences = saved.filter((sequence) => sequence && typeof sequence.id === "string" && typeof sequence.name === "string");
+    } catch (error) {
+      setSequenceStatus(errorMessage(error, "Saved sequences could not be listed. Please try again."), "error");
+    } finally {
+      sequencesLoading = false;
+      renderSavedSequences();
+    }
+  }
+
+  function storeSequenceMetadata(sequence) {
+    sequences = sequences.filter((item) => item.id !== sequence.id);
+    sequences.push(sequence);
+    renderSavedSequences(sequence.id);
+  }
+
+  function runSequenceOperation(operation, { loading = false, onError } = {}) {
+    if (!api || closeInProgress || isLoading || isLaunching || pendingSequenceOperations > 0) return Promise.resolve(false);
+    pendingSequenceOperations += 1;
+    clearDrag();
+    if (loading) setLoading(true);
+    else refreshSummary();
+    sequenceQueue = workspaceQueue.catch(() => {}).then(async () => {
+      try {
+        await initializationPromise;
+        // Drain every old-order autosave before a saved library can replace the active one.
+        if (!await saveSession(true)) throw new Error("Your current changes could not be saved. Please try again.");
+        await saveQueue;
+        await operation();
+        return true;
+      } catch (error) {
+        setSequenceStatus(errorMessage(error, "The saved sequence could not be changed. Please try again."), "error");
+        if (onError) onError(error);
+        else showError(error, "The saved sequence could not be changed. Please try again.");
+        return false;
+      } finally {
+        pendingSequenceOperations -= 1;
+        if (loading) setLoading(pendingImports > 0);
+        else refreshSummary();
+      }
+    });
+    workspaceQueue = sequenceQueue;
+    return sequenceQueue;
+  }
+
+  function showSequenceNameError(message) {
+    controls.nameError.textContent = message;
+    controls.nameError.hidden = false;
+    controls.sequenceName.setAttribute("aria-invalid", "true");
+  }
+
+  function openSaveSequenceDialog() {
+    if (controls.saveSequence.disabled) return;
+    clearDrag();
+    controls.sequenceName.value = "";
+    controls.nameError.hidden = true;
+    controls.sequenceName.setAttribute("aria-invalid", "false");
+    controls.saveDialog.showModal();
+    refreshSummary();
+    controls.sequenceName.focus();
+  }
+
+  function saveNamedSequence(update = false) {
+    if (!orderedIds.length || !validateDuration(true)) return;
+    const selected = update ? selectedSequence() : null;
+    const name = update ? selected?.name : controls.sequenceName.value.trim();
+    if (!name || name.length > 80) {
+      if (!update) showSequenceNameError(!name ? "Enter a name for this sequence." : "Use a name of 80 characters or fewer.");
+      return;
+    }
+    setSequenceStatus(update ? "Updating saved sequence…" : "Saving sequence…");
+    runSequenceOperation(async () => {
+      const sequence = await api.saveSequence({ name, ...(selected ? { id: selected.id } : {}), options: sequenceOptions() });
+      storeSequenceMetadata(sequence);
+      if (!update && controls.saveDialog.open) controls.saveDialog.close();
+      setSequenceStatus(`${update ? "Updated" : "Saved"} “${sequence.name}”.`);
+    }, { onError: (error) => {
+      if (!update && controls.saveDialog.open) showSequenceNameError(errorMessage(error, "The sequence could not be saved. Please try again."));
+      else showError(error, "The sequence could not be saved. Please try again.");
+    } });
+  }
+
+  function loadNamedSequence(play = false) {
+    const selected = selectedSequence();
+    if (!selected || sequenceModalOpen()) return;
+    setSequenceStatus(play ? "Opening saved slideshow…" : "Loading saved sequence…");
+    runSequenceOperation(async () => {
+      const result = await api.loadSequence(selected.id);
+      applyLibrary(result.library);
+      controls.feedback.hidden = true;
+      controls.alert.hidden = true;
+      storeSequenceMetadata(result.sequence);
+      const missing = result.missingCount;
+      const message = missing > 0
+        ? `Loaded “${result.sequence.name}” with ${orderedIds.length} available ${orderedIds.length === 1 ? "image" : "images"}. ${missing} original ${missing === 1 ? "file is" : "files are"} missing.`
+        : `Loaded “${result.sequence.name}”.`;
+      setSequenceStatus(message, missing > 0 ? "warning" : "success");
+      if (missing > 0) showError(new Error(message), message);
+      if (play && !closeInProgress) await api.launch(sequenceOptions());
+    }, { loading: true });
+  }
+
+  function openDeleteSequenceDialog() {
+    const selected = selectedSequence();
+    if (!selected || controls.deleteSequence.disabled) return;
+    clearDrag();
+    deletingSequenceId = selected.id;
+    controls.deleteName.textContent = `“${selected.name}”`;
+    controls.deleteDialog.showModal();
+    refreshSummary();
+    controls.deleteCancel.focus();
+  }
+
+  function deleteNamedSequence() {
+    const selected = sequences.find((sequence) => sequence.id === deletingSequenceId);
+    if (!selected) return;
+    setSequenceStatus("Deleting saved sequence…");
+    runSequenceOperation(async () => {
+      await api.deleteSequence(selected.id);
+      sequences = sequences.filter((sequence) => sequence.id !== selected.id);
+      renderSavedSequences();
+      if (controls.deleteDialog.open) controls.deleteDialog.close();
+      setSequenceStatus(`Deleted “${selected.name}”.`);
+    }, { onError: (error) => {
+      if (controls.deleteDialog.open) controls.deleteDialog.close();
+      showError(error, "The saved sequence could not be deleted. Please try again.");
+    } });
   }
 
   function isFileDrag(event) {
@@ -373,7 +605,7 @@
 
   function insertionAtPointer(x, y) {
     const gridBounds = controls.lineup.getBoundingClientRect();
-    if (isLoading || controls.lineup.hidden || x < gridBounds.left || x > gridBounds.right || y < gridBounds.top || y > gridBounds.bottom) return null;
+    if (editingBlocked() || controls.lineup.hidden || x < gridBounds.left || x > gridBounds.right || y < gridBounds.top || y > gridBounds.bottom) return null;
     const cards = [...controls.lineup.querySelectorAll(".image-card")].map((card, index) => ({ card, index, bounds: card.getBoundingClientRect() }));
     if (!cards.length) return null;
     const rows = [];
@@ -430,7 +662,7 @@
   }
 
   function dragScrollAmount() {
-    if (!dragPointer || isLoading || controls.lineup.hidden) return 0;
+    if (!dragPointer || editingBlocked() || controls.lineup.hidden) return 0;
     const bounds = controls.lineup.getBoundingClientRect();
     const { x, y } = dragPointer;
     if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return 0;
@@ -474,7 +706,7 @@
   }
 
   async function launch() {
-    if (!api || isLaunching || !orderedIds.length || !validateDuration(true)) return;
+    if (!api || editingBlocked() || isLaunching || !orderedIds.length || !validateDuration(true)) return;
     isLaunching = true;
     controls.alert.hidden = true;
     refreshSummary();
@@ -493,6 +725,12 @@
     addFiles(files);
   });
   document.addEventListener("dragenter", (event) => {
+    if (isFileDrag(event) && (pendingSequenceOperations > 0 || sequenceModalOpen() || closeInProgress)) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "none";
+      clearDrag();
+      return;
+    }
     if (draggedId) {
       updateDragPosition(event);
       if (dragInsertion) event.preventDefault();
@@ -506,6 +744,12 @@
     updateDragPosition(event);
   });
   document.addEventListener("dragover", (event) => {
+    if (isFileDrag(event) && (pendingSequenceOperations > 0 || sequenceModalOpen() || closeInProgress)) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "none";
+      clearDrag();
+      return;
+    }
     if (draggedId) {
       updateDragPosition(event);
       event.dataTransfer.dropEffect = dragInsertion ? "move" : "none";
@@ -532,6 +776,11 @@
   });
   document.addEventListener("drop", (event) => {
     event.preventDefault();
+    if (pendingSequenceOperations > 0 || sequenceModalOpen() || closeInProgress) {
+      clearDrag();
+      event.stopPropagation();
+      return;
+    }
     if (draggedId) {
       updateInsertionMarker(event.clientX, event.clientY);
       const id = draggedId;
@@ -559,7 +808,7 @@
   controls.launch.addEventListener("click", launch);
   controls.dismiss.addEventListener("click", () => { controls.alert.hidden = true; });
   controls.reset.addEventListener("click", () => {
-    if (!library) return;
+    if (!library || editingBlocked()) return;
     orderedIds = [...library.images].sort((a, b) => collator.compare(a.name, b.name)).map((image) => image.id);
     renderCards();
     renderStates();
@@ -567,9 +816,9 @@
     saveSession();
     announce("All images restored to filename order.");
   });
-  controls.duration.addEventListener("input", () => { validateDuration(true); refreshSummary(); saveSession(); });
-  controls.duration.addEventListener("blur", () => { validateDuration(true); saveSession(true); });
-  controls.loop.addEventListener("change", () => { refreshSummary(); saveSession(); });
+  controls.duration.addEventListener("input", () => { if (preferencesBlocked()) return; validateDuration(true); refreshSummary(); saveSession(); });
+  controls.duration.addEventListener("blur", () => { if (preferencesBlocked()) return; validateDuration(true); saveSession(true); });
+  controls.loop.addEventListener("change", () => { if (preferencesBlocked()) return; refreshSummary(); saveSession(); });
   controls.thumbnailSize.addEventListener("input", () => {
     if (controls.thumbnailSize.disabled) return;
     updateThumbnailSize();
@@ -580,17 +829,39 @@
     updateThumbnailSize();
     saveSession(true);
   });
+  controls.sequenceSelect.addEventListener("change", refreshSequenceInfo);
+  controls.saveSequence.addEventListener("click", openSaveSequenceDialog);
+  controls.saveForm.addEventListener("submit", (event) => { event.preventDefault(); saveNamedSequence(); });
+  controls.saveCancel.addEventListener("click", () => controls.saveDialog.close());
+  controls.sequenceName.addEventListener("input", () => {
+    controls.nameError.hidden = true;
+    controls.sequenceName.setAttribute("aria-invalid", "false");
+  });
+  controls.loadSequence.addEventListener("click", () => loadNamedSequence());
+  controls.playSequence.addEventListener("click", () => loadNamedSequence(true));
+  controls.updateSequence.addEventListener("click", () => saveNamedSequence(true));
+  controls.deleteSequence.addEventListener("click", openDeleteSequenceDialog);
+  controls.deleteConfirm.addEventListener("click", deleteNamedSequence);
+  controls.deleteCancel.addEventListener("click", () => controls.deleteDialog.close());
+  controls.saveDialog.addEventListener("close", refreshSummary);
+  controls.deleteDialog.addEventListener("close", refreshSummary);
+  [controls.saveDialog, controls.deleteDialog].forEach((dialog) => {
+    dialog.addEventListener("cancel", (event) => { if (pendingSequenceOperations > 0) event.preventDefault(); });
+  });
   document.querySelector(".brand").addEventListener("click", (event) => { event.preventDefault(); window.scrollTo({ top: 0, behavior: "smooth" }); });
   window.addEventListener("beforeunload", (event) => {
-    if (closingAllowed || (!sessionDirty && !saveTimer && pendingSaves === 0 && pendingImports === 0)) return;
+    if (closingAllowed || (!sessionDirty && !saveTimer && pendingSaves === 0 && pendingImports === 0 && pendingSequenceOperations === 0)) return;
     // Electron cancels closing when returnValue is false, without a browser prompt.
     event.preventDefault();
     event.returnValue = false;
     if (closeInProgress) return;
     closeInProgress = true;
+    refreshSummary();
     (async () => {
       try {
+        await workspaceQueue;
         await importQueue;
+        await sequenceQueue;
         await saveSession(true);
         await saveQueue;
       } catch {
@@ -606,7 +877,9 @@
     updateThumbnailSize();
     refreshSummary();
     if (!api) {
+      initialized = true;
       showError(null, "Open Stillframe through the desktop app to add images.");
+      refreshSummary();
       return;
     }
     setLoading(true);
@@ -615,10 +888,11 @@
       if (restored) applyLibrary(restored);
     } catch (error) { showError(error, "Your previous collection could not be restored. Add your images to start again."); }
     finally {
-      controls.thumbnailSize.disabled = false;
+      initialized = true;
       setLoading(pendingImports > 0);
     }
   }
 
   initializationPromise = initialize();
+  listSavedSequences();
 })();

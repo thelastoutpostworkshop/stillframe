@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld('slideshow', {
     return ipcRenderer.invoke('slideshow:add-images', filePaths, insertion);
   },
   restoreSession: () => ipcRenderer.invoke('slideshow:restore-session'),
+  listSequences: () => ipcRenderer.invoke('slideshow:list-sequences'),
+  saveSequence: (request) => ipcRenderer.invoke('slideshow:save-sequence', request),
+  loadSequence: (id) => ipcRenderer.invoke('slideshow:load-sequence', id),
+  deleteSequence: (id) => ipcRenderer.invoke('slideshow:delete-sequence', id),
   saveSession: (options) => ipcRenderer.invoke('slideshow:save-session', options),
   launch: (options) => ipcRenderer.invoke('slideshow:launch', options),
   getPlayback: () => ipcRenderer.invoke('slideshow:get-playback'),

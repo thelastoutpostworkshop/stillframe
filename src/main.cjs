@@ -7,6 +7,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { addImageFiles, createSession, emptyLibrary, normalizeStoredSettings, restoreImageFiles, scanImageFolder, validateImportPlacement, validatePlaybackOptions } = require('./library.cjs');
 const { MIN_WINDOW_SIZE, readWindowState, writeWindowState } = require('./window-state.cjs');
+const { validateSequenceId, validateSequenceRequest, listSequences, saveSequence, loadSequence, deleteSequence } = require('./sequences.cjs');
 
 // Integration runs can keep their temporary preferences separate from the desktop app.
 if (!app.isPackaged && process.env.STILLFRAME_USER_DATA) {
@@ -45,6 +46,10 @@ function enqueueMutation(action) {
 
 function sessionFile() {
   return path.join(app.getPath('userData'), 'slideshow-session.json');
+}
+
+function sequencesFile() {
+  return path.join(app.getPath('userData'), 'saved-sequences.json');
 }
 
 async function readSession() {
@@ -271,6 +276,37 @@ async function createPlayerWindow(options) {
 }
 
 function registerIpc() {
+  ipcMain.handle('slideshow:list-sequences', (event) => {
+    authorize(event, organizerWindow, organizerUrl);
+    return enqueueMutation(() => listSequences(sequencesFile()));
+  });
+
+  ipcMain.handle('slideshow:save-sequence', (event, request) => {
+    authorize(event, organizerWindow, organizerUrl);
+    const validated = validateSequenceRequest(request);
+    return enqueueMutation(async () => {
+      await ensureLibraryInitialized();
+      return saveSequence(sequencesFile(), validated, activeLibrary, activeImagePaths);
+    });
+  });
+
+  ipcMain.handle('slideshow:load-sequence', (event, id) => {
+    authorize(event, organizerWindow, organizerUrl);
+    validateSequenceId(id);
+    return enqueueMutation(async () => {
+      const loaded = await loadSequence(sequencesFile(), id);
+      await persistLibrary(loaded.library, loaded.imagePaths, null);
+      commitLibraryState({ ...loaded, deferredUnavailableSession: null });
+      return { library: activeLibrary, sequence: loaded.sequence, missingCount: loaded.missingCount };
+    });
+  });
+
+  ipcMain.handle('slideshow:delete-sequence', (event, id) => {
+    authorize(event, organizerWindow, organizerUrl);
+    validateSequenceId(id);
+    return enqueueMutation(() => deleteSequence(sequencesFile(), id));
+  });
+
   ipcMain.handle('slideshow:add-images', (event, filePaths, placement) => {
     authorize(event, organizerWindow, organizerUrl);
     const insertion = validateImportPlacement(placement);
