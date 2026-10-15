@@ -4,7 +4,7 @@ A Windows Electron app for arranging images and playing them fullscreen.
 
 ## Run the app
 
-Run `dist/Stillframe-1.5.0-x64-portable.exe` to open the app without installation.
+Run `dist/Stillframe-1.5.1-x64-portable.exe` to open the app without installation.
 
 The Windows x64 portable build is unsigned.
 
@@ -30,7 +30,7 @@ Your image paths, chosen order, exclusions, thumbnail size, duration, and repeat
 
 Use **Saved sequences** to keep multiple named slideshows. **New sequence** creates a named empty sequence that you can fill with images later. **Save as** creates a named copy of the current images and settings. The active sequence name appears above the gallery. Adding, removing, reordering images, or changing the time per image, repeat setting, or thumbnail size automatically saves that active sequence, including when its last image is removed. The app remembers the active sequence across restarts.
 
-Choose a saved sequence and use **Load saved** to make it active for editing, or **Play saved** to load it and start fullscreen playback. Empty sequences can be loaded and edited; add an image to enable playback. **Delete** removes only the saved sequence and keeps the current images open.
+Selecting a saved sequence immediately loads its images and settings and makes it active for editing. Changes to the previous sequence finish saving before the switch. Use **Play saved** to start fullscreen playback. Empty sequences can be selected and edited; add an image to enable playback. **Delete** removes only the saved sequence and keeps the current images open.
 
 Saved sequences remain on this computer across app restarts and reference your original files. Keep those files at their original locations. Loading skips unavailable images and reports how many are missing; the saved sequence keeps its references so restoring those files makes them available again. If none of its images are available, the current collection stays open.
 

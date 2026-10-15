@@ -643,7 +643,8 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
   async function select(sequence) {
     await eventually(() => organizer.locator('#sequence-select option').evaluateAll((options) => options.map((option) => option.value)),
       (values) => values.includes(sequence.id), 'The sequence must appear in the native selection control');
-    await organizer.locator('#sequence-select').selectOption(sequence.id);
+    const selector = organizer.locator('#sequence-select');
+    if (await selector.inputValue() !== sequence.id) await selector.selectOption(sequence.id);
   }
   async function preferences(settings) {
     await organizer.locator('#duration').fill(String(settings.durationSeconds));
@@ -655,6 +656,8 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
       (value) => value === (sequence?.id ?? null), 'The durable active identity must match the sequence being edited');
     await eventually(() => organizer.locator('#active-sequence-name').getAttribute('data-sequence-id'),
       (value) => value === (sequence?.id ?? ''), 'The gallery identity must match the editing binding');
+    await eventually(() => organizer.locator('#sequence-select').inputValue(),
+      (value) => value === (sequence?.id ?? ''), 'The sequence selector must show the active identity or unnamed placeholder');
     if (sequence) await eventually(() => organizer.locator('#active-sequence-name').textContent(),
       (text) => text.includes(sequence.name), 'The gallery must identify the active sequence separately from the dropdown');
   }
@@ -703,7 +706,7 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
   async function remove(id) {
     await organizer.locator(`.image-card[data-image-id="${id}"]`).getByRole('button', { name: /^Remove / }).click();
   }
-  async function load(sequence) { await select(sequence); await organizer.locator('#load-sequence').click(); }
+  async function load(sequence) { await select(sequence); }
   async function erase(sequence, { cancel = false, close = false } = {}) {
     await select(sequence);
     await organizer.locator('#delete-sequence').click();
@@ -728,6 +731,7 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     await ready();
     assert.deepEqual(await list(), []);
     assert.equal(await organizer.locator('#update-sequence').count(), 0, 'Active sequences save automatically without an Update action');
+    assert.equal(await organizer.locator('#load-sequence').count(), 0, 'Choosing a saved sequence must load directly without a separate Load action');
     assert.equal(await organizer.locator('#save-sequence').isEnabled(), true, 'Save as must also accept an empty lineup');
     const first = await named('Morning #1 \u2014 caf\u00e9', { empty: true, close: true });
     assert.equal(first.imageCount, 0);
@@ -752,22 +756,31 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     assert.notEqual(second.id, first.id, 'Save as must establish a separate active copy');
     await assertActive(firstOrder, firstSettings, second);
     assert.deepEqual((await store()).sequences.find((item) => item.id === first.id), firstRecord);
-    await select(first); // Selecting a load target must not change the editing binding.
     await remove(ids[0]);
     await organizer.locator(`.image-card[data-image-id="${ids[1]}"] [data-action="earlier"]`).click();
     await organizer.locator('#image-files').setInputFiles([filePaths[3]]);
     const secondOrder = [ids[1], ids[2], ids[3]];
     await waitForIds(organizer, secondOrder, 'An import must append to the active copy');
+    await delayCall('slideshow:save-session');
     await preferences(secondSettings);
-    await record(second, [filePaths[1], filePaths[2], filePaths[3]], secondSettings);
-    assert.equal(await organizer.locator('#sequence-select').inputValue(), first.id,
-      'Autosave metadata refresh must preserve the independently selected load target');
-    await assertBinding(second);
+    await select(first); // Switch while the previous sequence still has queued/debounced saves.
+    await assertActive(firstOrder, firstSettings, first);
+    const secondRecord = await record(second, [filePaths[1], filePaths[2], filePaths[3]], secondSettings);
+    assert.deepEqual((await store()).sequences.find((item) => item.id === first.id), firstRecord,
+      'Switching must flush the previous sequence before loading the chosen saved state');
+    const editedFirstSettings = { ...firstSettings, durationSeconds: 2.35, thumbnailSize: 235 };
+    await preferences(editedFirstSettings);
+    await record(first, [filePaths[2], filePaths[0], filePaths[1]], editedFirstSettings);
+    assert.deepEqual((await store()).sequences.find((item) => item.id === second.id), secondRecord,
+      'Edits after selecting a sequence must autosave only to the newly active sequence');
+    await preferences(firstSettings);
+    await record(first, [filePaths[2], filePaths[0], filePaths[1]], firstSettings);
+    await delayCall('slideshow:load-sequence');
+    await select(second);
+    assert.equal(await organizer.locator('#sequence-select').isDisabled(), true, 'An in-flight selection load must prevent overlapping switches');
     await restart();
     await assertActive(secondOrder, secondSettings, second);
     await record(second, [filePaths[1], filePaths[2], filePaths[3]], secondSettings);
-    assert.deepEqual((await store()).sequences.find((item) => item.id === first.id), firstRecord,
-      'Dropdown selection must not redirect edits from the active copy to another sequence');
     await organizer.locator('#save-sequence').click();
     await organizer.locator('#sequence-name').fill(first.name);
     await organizer.locator('#sequence-save-confirm').click();
@@ -857,6 +870,13 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     await assertActive([], emptySettings, empty);
     await select(empty);
     assert.equal(await organizer.locator('#play-sequence').isDisabled(), true);
+    await organizer.locator('#reset-order').click();
+    assert.equal(await organizer.locator('#play-sequence').isEnabled(), true,
+      'Restoring the imported selection must enable Play before its metadata debounce');
+    await waitForIds(organizer, [ids[3]], 'Reset must restore the last excluded original');
+    await remove(ids[3]);
+    assert.equal(await organizer.locator('#play-sequence').isDisabled(), true);
+    await record(empty, [], emptySettings);
     const emptyCopy = await named('Empty copy', { close: true });
     await record(emptyCopy, [], emptySettings);
     await assertActive([], emptySettings, emptyCopy);
@@ -874,10 +894,21 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     await assertActive([ids[3]], detachedSettings, null);
     assert.equal(await fs.readFile(cataloguePath, 'utf8'), detachedCatalogue, 'Edits after deleting the active sequence must not recreate it or change another entry');
 
+    // A failed choice must reset to the placeholder so the same name can be retried.
+    await makeMissing(filePaths[0]); await makeMissing(filePaths[1]); await makeMissing(filePaths[2]);
+    await select(first);
+    await eventually(() => organizer.locator('#alert').isVisible(), Boolean, 'Unavailable originals must report a failed selection');
+    await assertActive([ids[3]], detachedSettings, null);
+    assert.equal(await fs.readFile(cataloguePath, 'utf8'), detachedCatalogue);
+    await repairFiles();
     await load(first);
     await assertActive(firstOrder, firstSettings, first);
     await erase(second);
+    await assertActive(secondOrder, secondSettings, null);
+    await load(first);
     await assertActive(firstOrder, firstSettings, first);
+    await load(empty);
+    await assertActive([], emptySettings, empty);
     await makeMissing(filePaths[0]);
     await load(first);
     await assertActive([ids[2], ids[1]], firstSettings, first);
@@ -898,16 +929,6 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     const repairPaths = [filePaths[0], filePaths[1], filePaths[3]];
     await record(first, repairPaths, recoverySettings);
     await makeMissing(filePaths[1]); await makeMissing(filePaths[2]); await makeMissing(filePaths[3]);
-    const beforeFailure = await fs.readFile(sessionPath, 'utf8');
-    const catalogueBeforeFailure = await fs.readFile(cataloguePath, 'utf8');
-    if (await organizer.locator('#alert').isVisible()) await organizer.locator('#dismiss-alert').click();
-    await load(first);
-    await eventually(() => organizer.locator('#alert').evaluate((alert) => ({ message: alert.textContent, visible: !alert.hidden })),
-      (alert) => alert.visible && /missing|unavailable|could not|not available|no.*image/i.test(alert.message), 'A nonempty all-missing sequence must report an error');
-    await friendly('#alert'); await friendly('#sequence-status');
-    await assertActive([ids[1], ids[3]], recoverySettings, first);
-    assert.equal(await fs.readFile(sessionPath, 'utf8'), beforeFailure, 'A failed load must preserve the active autosession');
-    assert.equal(await fs.readFile(cataloguePath, 'utf8'), catalogueBeforeFailure);
     await restart();
     await assertActive([], recoverySettings, first);
     await preferences(repairedSettings);
@@ -918,19 +939,37 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     await assertActive([], repairedSettings, offlineCopy);
     assert.deepEqual((await session()).filePaths, [], 'Saving an empty copy must not inherit another sequence\'s deferred unavailable inventory');
     await record(offlineCopy, [], repairedSettings);
+    const beforeFailure = await fs.readFile(sessionPath, 'utf8');
+    const catalogueBeforeFailure = await fs.readFile(cataloguePath, 'utf8');
+    if (await organizer.locator('#alert').isVisible()) await organizer.locator('#dismiss-alert').click();
+    await select(first);
+    await eventually(() => organizer.locator('#alert').evaluate((alert) => ({ message: alert.textContent, visible: !alert.hidden })),
+      (alert) => alert.visible && /missing|unavailable|could not|not available|no.*image/i.test(alert.message), 'A nonempty all-missing choice must report an error');
+    await friendly('#alert'); await friendly('#sequence-status');
+    await assertActive([], repairedSettings, offlineCopy);
+    assert.equal(await fs.readFile(sessionPath, 'utf8'), beforeFailure, 'A failed selection must preserve the active autosession');
+    assert.equal(await fs.readFile(cataloguePath, 'utf8'), catalogueBeforeFailure);
     await repairFiles();
+    const repairedOrder = [ids[0], ids[1], ids[3]];
+    await select(first);
+    await assertActive(repairedOrder, repairedSettings, first);
+    await select(offlineCopy);
+    await assertActive([], repairedSettings, offlineCopy);
     await restart();
     await assertActive([], repairedSettings, offlineCopy);
     await load(first);
-    const repairedOrder = [ids[0], ids[1], ids[3]];
     await assertActive(repairedOrder, repairedSettings, first);
     await erase(offlineCopy);
-    await assertBinding(first);
+    await assertActive([], repairedSettings, null);
     await select(empty);
+    await assertActive([], emptySettings, empty);
     assert.equal(await organizer.locator('#play-sequence').isDisabled(), true);
-    await organizer.screenshot({ path: path.join(artifactDirectory, 'saved-sequences-smoke.png') });
+    await organizer.screenshot({ path: path.join(artifactDirectory, 'saved-empty-sequence-smoke.png') });
     await erase(empty);
-    await assertBinding(first);
+    await assertActive([], emptySettings, null);
+    await select(first);
+    await assertActive(repairedOrder, repairedSettings, first);
+    await organizer.screenshot({ path: path.join(artifactDirectory, 'saved-sequences-smoke.png') });
     const finalSettings = { ...repairedSettings, durationSeconds: 3.75 };
     await preferences(finalSettings);
     await restart();
@@ -1033,7 +1072,7 @@ async function assertControlsHidden(player, description) {
   );
 }
 
-async function assertControlsVisible(player, description) {
+async function assertControlsVisible(player, description, timeout = 10000) {
   await eventually(
     () => player.locator('#controls').evaluate((bar) => {
       const style = getComputedStyle(bar);
@@ -1042,6 +1081,7 @@ async function assertControlsVisible(player, description) {
     }),
     Boolean,
     description,
+    timeout,
   );
 }
 
@@ -1054,14 +1094,36 @@ async function assertPauseCue(player, visible, description, timeout = 10000) {
 }
 
 async function revealAndExerciseTopBar(player, application) {
-  await application.evaluate(({ BrowserWindow }) => {
-    const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/player.html'));
-    window.focus();
+  await player.evaluate(() => {
+    window.__smokePointerTrace = [];
+    const record = (event) => {
+      window.__smokePointerTrace.push({ type: event.type, x: event.clientX, y: event.clientY, focused: document.hasFocus() });
+      if (window.__smokePointerTrace.length > 40) window.__smokePointerTrace.shift();
+    };
+    document.addEventListener('mousemove', record, true);
+    document.addEventListener('mouseleave', record);
+    window.addEventListener('blur', record);
   });
-  await eventually(() => player.evaluate(() => document.hasFocus()), Boolean, 'The test player must have native focus for pointer controls');
   const viewport = await player.evaluate(() => ({ width: innerWidth, height: innerHeight }));
-  await player.mouse.move(viewport.width / 2, 12);
-  await assertControlsVisible(player, 'Moving near the top must reveal the slideshow bar');
+  for (let attempt = 0; ; attempt++) {
+    await player.evaluate(() => { window.__smokePointerTrace = []; });
+    await application.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows().find((candidate) => candidate.webContents.getURL().endsWith('/player.html'));
+      window.focus(); window.webContents.focus();
+    });
+    await eventually(() => player.evaluate(() => document.hasFocus()), Boolean, 'The test player must have native focus for pointer controls');
+    await player.mouse.move(viewport.width / 2, viewport.height / 2);
+    await player.mouse.move(viewport.width / 2, 12);
+    try {
+      await assertControlsVisible(player, 'Moving near the top must reveal the slideshow bar', 1200);
+      break;
+    } catch (error) {
+      const trace = await player.evaluate(() => window.__smokePointerTrace);
+      // Native focus/leave events can invalidate a delivered test move. Retry only those cases.
+      if (attempt < 2 && trace.some((event) => event.type === 'blur' || event.type === 'mouseleave')) continue;
+      throw new Error(`${error.message}. Native pointer trace: ${JSON.stringify(trace)}`, { cause: error });
+    }
+  }
   const bounds = await player.locator('#controls').boundingBox();
   assert.ok(bounds && bounds.y >= 0 && bounds.y <= 64 && bounds.y + bounds.height < viewport.height / 2,
     'The revealed slideshow bar must sit at the top of the viewport');
@@ -1472,7 +1534,7 @@ async function main() {
     await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: active sequence autosave/dropdown-independent binding/Newempty/SaveAscopy/emptyreload/delete-detach/load/directPlay/duplicate validation/close durability/rollback/missing-reference merge and repair/player authorization; native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, brief keyboard-and-button Paused cue/auto-hide/resume-cancel, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: sequence selection-autoload/queued-save switching/failed-choice retry/unnamed placeholder/active autosave/Newempty/SaveAscopy/emptyreload/delete-detach/directPlay/duplicate validation/close durability/rollback/missing-reference merge and repair/player authorization; native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, brief keyboard-and-button Paused cue/auto-hide/resume-cancel, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

@@ -12,7 +12,7 @@
     runtime: $("runtime-summary"), alert: $("alert"), alertMessage: $("alert-message"), dismiss: $("dismiss-alert"),
     status: $("save-status"), announcer: $("announcer"),
     sequenceSelect: $("sequence-select"), sequenceInfo: $("sequence-info"), sequenceStatus: $("sequence-status"),
-    newSequence: $("new-sequence"), saveSequence: $("save-sequence"), loadSequence: $("load-sequence"), playSequence: $("play-sequence"),
+    newSequence: $("new-sequence"), saveSequence: $("save-sequence"), playSequence: $("play-sequence"),
     deleteSequence: $("delete-sequence"), activeSequenceName: $("active-sequence-name"),
     saveDialog: $("sequence-save-dialog"), saveForm: $("sequence-save-form"), sequenceName: $("sequence-name"),
     saveDialogTitle: $("sequence-save-title"), saveDialogDescription: $("sequence-save-description"),
@@ -90,9 +90,8 @@
     controls.newSequence.disabled = sequenceBlocked || !validCurrent;
     controls.saveSequence.disabled = sequenceBlocked || !validCurrent;
     controls.sequenceSelect.disabled = sequenceBlocked || !sequences.length;
-    controls.loadSequence.disabled = sequenceBlocked || !selected;
-    controls.playSequence.disabled = sequenceBlocked || !selected || selected.imageCount === 0
-      || (selected.id === activeSequenceId && orderedIds.length === 0);
+    controls.playSequence.disabled = sequenceBlocked || !selected
+      || (selected.id === activeSequenceId ? orderedIds.length === 0 : selected.imageCount === 0);
     controls.deleteSequence.disabled = sequenceBlocked || !selected;
     controls.sequenceName.disabled = pendingSequenceOperations > 0;
     controls.saveConfirm.disabled = pendingSequenceOperations > 0;
@@ -472,27 +471,29 @@
     const sequence = selectedSequence();
     controls.sequenceInfo.textContent = sequence
       ? `${sequence.imageCount} ${sequence.imageCount === 1 ? "image" : "images"} · ${formatDuration(sequence.durationSeconds)} each · ${sequence.loop ? "Repeat" : "Play once"}`
-      : "Choose a saved sequence to load or play.";
+      : "Select a saved sequence to start editing.";
     refreshActiveSequenceName();
     refreshSummary();
   }
 
   function renderSavedSequences(preferredId = controls.sequenceSelect.value) {
     controls.sequenceSelect.replaceChildren();
-    if (!sequences.length) {
-      const option = document.createElement("option");
-      option.value = "";
-      option.textContent = sequencesLoading ? "Loading saved sequences…" : "No saved sequences yet";
-      controls.sequenceSelect.append(option);
-    } else {
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.disabled = true;
+    placeholder.textContent = sequencesLoading ? "Loading saved sequences…"
+      : sequences.length ? "Choose a sequence…" : "No saved sequences yet";
+    controls.sequenceSelect.append(placeholder);
+    if (sequences.length) {
       sequences.sort((a, b) => collator.compare(a.name, b.name)).forEach((sequence) => {
         const option = document.createElement("option");
         option.value = sequence.id;
         option.textContent = sequence.name;
         controls.sequenceSelect.append(option);
       });
-      controls.sequenceSelect.value = sequences.some((sequence) => sequence.id === preferredId) ? preferredId : sequences[0].id;
     }
+    controls.sequenceSelect.value = sequences.some((sequence) => sequence.id === preferredId) ? preferredId
+      : sequences.some((sequence) => sequence.id === activeSequenceId) ? activeSequenceId : "";
     refreshSequenceInfo();
   }
 
@@ -607,7 +608,8 @@
 
   function loadNamedSequence(play = false) {
     const selected = selectedSequence();
-    if (!selected || sequenceModalOpen() || (play && (selected.imageCount === 0 || (selected.id === activeSequenceId && orderedIds.length === 0)))) return;
+    if (!selected || sequenceModalOpen()
+      || (play && (selected.id === activeSequenceId ? orderedIds.length === 0 : selected.imageCount === 0))) return;
     setSequenceStatus(play ? "Opening saved slideshow…" : "Loading saved sequence…");
     runSequenceOperation(async () => {
       const result = await api.loadSequence(selected.id);
@@ -622,7 +624,10 @@
       setSequenceStatus(message, missing > 0 ? "warning" : "success");
       if (missing > 0) showError(new Error(message), message);
       if (play && orderedIds.length && !closeInProgress) await api.launch(sequenceOptions());
-    }, { loading: true });
+    }, { loading: true, onError: (error) => {
+      renderSavedSequences(activeSequenceId || "");
+      showError(error, "The saved sequence could not be loaded. Please try again.");
+    } });
   }
 
   function openDeleteSequenceDialog() {
@@ -893,7 +898,10 @@
     updateThumbnailSize();
     saveSession(true);
   });
-  controls.sequenceSelect.addEventListener("change", refreshSequenceInfo);
+  controls.sequenceSelect.addEventListener("change", () => {
+    refreshSequenceInfo();
+    loadNamedSequence();
+  });
   controls.newSequence.addEventListener("click", () => openSaveSequenceDialog("empty"));
   controls.saveSequence.addEventListener("click", () => openSaveSequenceDialog("copy"));
   controls.saveForm.addEventListener("submit", (event) => { event.preventDefault(); saveNamedSequence(); });
@@ -902,7 +910,6 @@
     controls.nameError.hidden = true;
     controls.sequenceName.setAttribute("aria-invalid", "false");
   });
-  controls.loadSequence.addEventListener("click", () => loadNamedSequence());
   controls.playSequence.addEventListener("click", () => loadNamedSequence(true));
   controls.deleteSequence.addEventListener("click", openDeleteSequenceDialog);
   controls.deleteConfirm.addEventListener("click", deleteNamedSequence);
