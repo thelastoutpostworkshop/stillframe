@@ -45,16 +45,16 @@
         </section>
         <section class="sidebar-section saved-sequences" aria-labelledby="sequences-title">
           <div class="section-label"><span class="step-number">03</span><h2 id="sequences-title">Saved sequences</h2></div>
-          <button id="save-sequence" class="button sidebar-button" type="button" disabled>Save sequence</button>
+          <div class="sequence-create-actions"><button id="new-sequence" class="button sidebar-button" type="button" disabled>New sequence</button><button id="save-sequence" class="button sidebar-button" type="button" disabled>Save as…</button></div>
           <label class="sr-only" for="sequence-select">Saved sequence</label>
           <select id="sequence-select" class="sequence-select" aria-describedby="sequence-info" disabled><option value="">Loading saved sequences…</option></select>
-          <p id="sequence-info" class="sequence-info">Save your image order and settings for later.</p>
+          <p id="sequence-info" class="sequence-info">Choose a saved sequence to load or play.</p>
           <div class="sequence-actions">
             <button id="load-sequence" class="button sidebar-button" type="button" disabled>Load saved</button>
             <button id="play-sequence" class="button sidebar-button sequence-play" type="button" disabled><svg class="icon"><use href="#icon-play" /></svg>Play saved</button>
-            <button id="update-sequence" class="sequence-text-button" type="button" disabled>Update selected</button>
             <button id="delete-sequence" class="sequence-text-button" type="button" disabled>Delete</button>
           </div>
+          <p class="sequence-autosave-note">Changes to your active sequence save automatically.</p>
           <p id="sequence-status" class="sequence-status" role="status" hidden></p>
         </section>
       </aside>
@@ -64,7 +64,7 @@
           <div id="alert" class="alert" role="alert" hidden><span id="alert-message"></span><button id="dismiss-alert" type="button" aria-label="Dismiss message"><svg class="icon"><use href="#icon-close" /></svg></button></div>
           <section class="collection" aria-labelledby="collection-title">
             <div class="collection-toolbar">
-              <div class="collection-title-group"><h1 id="collection-title">Images</h1><span id="image-count" class="count-badge">0 images</span></div>
+              <div class="collection-heading"><div class="collection-title-group"><h1 id="collection-title">Images</h1><span id="image-count" class="count-badge">0 images</span></div><p id="active-sequence-name" class="active-sequence-name" data-sequence-id="">Editing: Unnamed sequence</p></div>
               <div class="collection-actions">
                 <div class="thumbnail-size-control"><label for="thumbnail-size">Thumbnail size</label><input id="thumbnail-size" type="range" min="160" max="360" step="1" value="220" aria-describedby="thumbnail-size-value" disabled /><output id="thumbnail-size-value" for="thumbnail-size">220 px</output></div>
                 <button id="reset-order" class="button subtle-button" type="button" title="Restore all imported images in filename order" disabled><svg class="icon"><use href="#icon-reset" /></svg>Reset order</button>
@@ -87,12 +87,12 @@
     </div>
     <dialog id="sequence-save-dialog" class="sequence-dialog" aria-labelledby="sequence-save-title">
       <form id="sequence-save-form" novalidate>
-        <h2 id="sequence-save-title">Save sequence</h2>
-        <p>Keep this image order and slideshow settings for later.</p>
+        <h2 id="sequence-save-title">Save as</h2>
+        <p id="sequence-save-description">Save a copy of this image order and slideshow settings.</p>
         <label for="sequence-name">Sequence name</label>
         <input id="sequence-name" name="name" type="text" maxlength="80" required autocomplete="off" aria-describedby="sequence-name-error" />
         <p id="sequence-name-error" class="dialog-error" role="alert" hidden></p>
-        <div class="dialog-actions"><button id="sequence-save-cancel" class="button subtle-button" type="button">Cancel</button><button id="sequence-save-confirm" class="button dialog-primary" type="submit">Save sequence</button></div>
+        <div class="dialog-actions"><button id="sequence-save-cancel" class="button subtle-button" type="button">Cancel</button><button id="sequence-save-confirm" class="button dialog-primary" type="submit">Save as</button></div>
       </form>
     </dialog>
     <dialog id="sequence-delete-dialog" class="sequence-dialog" aria-labelledby="sequence-delete-title">

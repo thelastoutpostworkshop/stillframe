@@ -7,7 +7,8 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { addImageFiles, createSession, emptyLibrary, normalizeStoredSettings, restoreImageFiles, scanImageFolder, validateImportPlacement, validatePlaybackOptions } = require('./library.cjs');
 const { MIN_WINDOW_SIZE, readWindowState, writeWindowState } = require('./window-state.cjs');
-const { validateSequenceId, validateSequenceRequest, listSequences, saveSequence, loadSequence, deleteSequence } = require('./sequences.cjs');
+const { validateSequenceId, validateSequenceRequest, validateCreateSequenceRequest, listSequences, saveSequence,
+  createSequence, findSequence, autosaveSequence, loadSequence, deleteSequence, withSequenceRollback } = require('./sequences.cjs');
 
 // Integration runs can keep their temporary preferences separate from the desktop app.
 if (!app.isPackaged && process.env.STILLFRAME_USER_DATA) {
@@ -24,6 +25,8 @@ let organizerWindow = null;
 let flushOrganizerWindowState = null;
 let playerWindow = null;
 let activeLibrary = null;
+let activeSequenceId = null;
+let activeSequenceMetadata = null;
 let activeImagePaths = new Map();
 let deferredUnavailableSession = null;
 let playback = null;
@@ -67,6 +70,7 @@ async function persistLibrary(library, imagePaths = activeImagePaths, unavailabl
   const saved = unavailableSession && library.images.length === 0
     ? { ...unavailableSession, version: unavailableSession.version === 2 ? 2 : 1, ...normalizeStoredSettings(library) }
     : createSession(library, imagePaths);
+  if (saved.version === 2) saved.activeSequenceId = library.activeSequenceId || null;
   const filename = sessionFile();
   const temporaryFile = `${filename}.${process.pid}.tmp`;
   await fs.mkdir(path.dirname(filename), { recursive: true });
@@ -83,28 +87,63 @@ async function loadStoredLibrary() {
   const saved = await readSession();
   if (saved?.version === 2 && Array.isArray(saved.filePaths)) {
     const restored = await restoreImageFiles(saved);
-    return {
+    return restoreSequenceBinding({
       ...restored,
       deferredUnavailableSession: saved.filePaths.length > 0 && restored.library.images.length === 0 ? saved : null,
-    };
+    }, saved);
   }
   if (saved && (saved.version === 1 || saved.version === undefined) && typeof saved.folderPath === 'string') {
     let restored;
     try {
       restored = await scanImageFolder(saved.folderPath, saved);
     } catch {
-      return { library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: saved };
+      return restoreSequenceBinding({ library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: saved }, saved);
     }
     await persistLibrary(restored.library, restored.imagePaths, null);
-    return { ...restored, deferredUnavailableSession: null };
+    return restoreSequenceBinding({ ...restored, deferredUnavailableSession: null }, saved);
   }
-  return { library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: null };
+  return restoreSequenceBinding({ library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: null }, saved);
+}
+
+async function restoreSequenceBinding(restored, saved) {
+  let id = null;
+  let sequence = null;
+  try { if (saved?.version === 2 && saved.activeSequenceId) id = validateSequenceId(saved.activeSequenceId); }
+  catch {}
+  if (id) {
+    try {
+      sequence = await findSequence(sequencesFile(), id);
+      if (!sequence) id = null;
+    } catch {
+      // Retain a syntactically valid binding on catalog read failure so autosaving reports that failure.
+    }
+  }
+  return { ...restored, activeSequenceId: id, activeSequence: sequence };
+}
+
+function sequenceLibrary(library, id = activeSequenceId, sequence = activeSequenceMetadata) {
+  return { ...library, activeSequenceId: id, activeSequence: sequence };
 }
 
 function commitLibraryState(restored) {
-  activeLibrary = restored.library;
+  activeSequenceId = restored.activeSequenceId ?? restored.library.activeSequenceId ?? null;
+  activeSequenceMetadata = restored.activeSequence ?? restored.library.activeSequence ?? null;
+  activeLibrary = sequenceLibrary(restored.library);
   activeImagePaths = restored.imagePaths;
   deferredUnavailableSession = restored.deferredUnavailableSession || null;
+}
+
+async function persistWorkspace(library, imagePaths = activeImagePaths) {
+  const commit = async () => {
+    const sequence = activeSequenceId
+      ? await autosaveSequence(sequencesFile(), activeSequenceId, library, imagePaths, activeLibrary) : null;
+    const candidate = sequenceLibrary(library, sequence?.id || null, sequence);
+    const deferred = library.images.length ? null : deferredUnavailableSession;
+    await persistLibrary(candidate, imagePaths, deferred);
+    commitLibraryState({ library: candidate, imagePaths, deferredUnavailableSession: deferred });
+    return activeLibrary;
+  };
+  return activeSequenceId ? withSequenceRollback(sequencesFile(), commit) : commit();
 }
 
 async function ensureLibraryInitialized() {
@@ -286,7 +325,29 @@ function registerIpc() {
     const validated = validateSequenceRequest(request);
     return enqueueMutation(async () => {
       await ensureLibraryInitialized();
-      return saveSequence(sequencesFile(), validated, activeLibrary, activeImagePaths);
+      return withSequenceRollback(sequencesFile(), async () => {
+        const sequence = await saveSequence(sequencesFile(), validated, activeLibrary, activeImagePaths);
+        const candidate = sequenceLibrary({ ...activeLibrary, ...validated.options }, sequence.id, sequence);
+        await persistLibrary(candidate, activeImagePaths, null);
+        commitLibraryState({ library: candidate, imagePaths: activeImagePaths, deferredUnavailableSession: null });
+        return sequence;
+      });
+    });
+  });
+
+  ipcMain.handle('slideshow:create-sequence', (event, request) => {
+    authorize(event, organizerWindow, organizerUrl);
+    const validated = validateCreateSequenceRequest(request);
+    return enqueueMutation(async () => {
+      await ensureLibraryInitialized();
+      return withSequenceRollback(sequencesFile(), async () => {
+        const sequence = await createSequence(sequencesFile(), validated, activeLibrary);
+        const candidate = sequenceLibrary(emptyLibrary(sequence), sequence.id, sequence);
+        const imagePaths = new Map();
+        await persistLibrary(candidate, imagePaths, null);
+        commitLibraryState({ library: candidate, imagePaths, deferredUnavailableSession: null });
+        return { library: activeLibrary, sequence };
+      });
     });
   });
 
@@ -295,8 +356,9 @@ function registerIpc() {
     validateSequenceId(id);
     return enqueueMutation(async () => {
       const loaded = await loadSequence(sequencesFile(), id);
-      await persistLibrary(loaded.library, loaded.imagePaths, null);
-      commitLibraryState({ ...loaded, deferredUnavailableSession: null });
+      const candidate = sequenceLibrary(loaded.library, loaded.sequence.id, loaded.sequence);
+      await persistLibrary(candidate, loaded.imagePaths, null);
+      commitLibraryState({ ...loaded, library: candidate, deferredUnavailableSession: null });
       return { library: activeLibrary, sequence: loaded.sequence, missingCount: loaded.missingCount };
     });
   });
@@ -304,7 +366,18 @@ function registerIpc() {
   ipcMain.handle('slideshow:delete-sequence', (event, id) => {
     authorize(event, organizerWindow, organizerUrl);
     validateSequenceId(id);
-    return enqueueMutation(() => deleteSequence(sequencesFile(), id));
+    return enqueueMutation(async () => {
+      await ensureLibraryInitialized();
+      return withSequenceRollback(sequencesFile(), async () => {
+        await deleteSequence(sequencesFile(), id);
+        if (id === activeSequenceId) {
+          const candidate = sequenceLibrary(activeLibrary, null, null);
+          await persistLibrary(candidate);
+          commitLibraryState({ library: candidate, imagePaths: activeImagePaths, deferredUnavailableSession });
+        }
+        return { ok: true, activeSequenceId, sequence: activeSequenceMetadata };
+      });
+    });
   });
 
   ipcMain.handle('slideshow:add-images', (event, filePaths, placement) => {
@@ -313,11 +386,7 @@ function registerIpc() {
     return enqueueMutation(async () => {
       await ensureLibraryInitialized();
       const imported = await addImageFiles(filePaths, activeLibrary, activeImagePaths, insertion);
-      await persistLibrary(imported.library, imported.imagePaths);
-      activeLibrary = imported.library;
-      activeImagePaths = imported.imagePaths;
-      if (activeLibrary.images.length > 0) deferredUnavailableSession = null;
-      return activeLibrary;
+      return persistWorkspace(imported.library, imported.imagePaths);
     });
   });
 
@@ -335,9 +404,8 @@ function registerIpc() {
       await ensureLibraryInitialized();
       const validated = validatePlaybackOptions(options, activeLibrary.images, { allowEmpty: true });
       const candidate = { ...activeLibrary, ...validated };
-      await persistLibrary(candidate);
-      activeLibrary = candidate;
-      return { ok: true };
+      await persistWorkspace(candidate);
+      return { ok: true, activeSequenceId, sequence: activeSequenceMetadata };
     });
   });
 
@@ -347,8 +415,7 @@ function registerIpc() {
       await ensureLibraryInitialized();
       const validated = validatePlaybackOptions(options, activeLibrary.images);
       const candidate = { ...activeLibrary, ...validated };
-      await persistLibrary(candidate);
-      activeLibrary = candidate;
+      await persistWorkspace(candidate);
       await createPlayerWindow(validated);
       return { ok: true };
     });

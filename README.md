@@ -4,7 +4,7 @@ A Windows Electron app for arranging images and playing them fullscreen.
 
 ## Run the app
 
-Run `dist/Stillframe-1.4.0-x64-portable.exe` to open the app without installation.
+Run `dist/Stillframe-1.5.0-x64-portable.exe` to open the app without installation.
 
 The Windows x64 portable build is unsigned.
 
@@ -20,7 +20,7 @@ The thumbnail gallery uses the available window area. Every card stays the same 
 
 The app remembers the organizer window's size and whether it was maximized. Your next launch restores that size, adjusted to fit the current screen when needed.
 
-During playback, **Space** pauses/resumes, **Left/Right** changes images, and **Escape** returns to the organizer. The controls are hidden initially. Move the mouse near the top edge to show the bar at the top; it stays visible while you use it and hides again when the pointer moves away. With repeat off, the slideshow holds the last image when finished; Space replays it from the beginning.
+During playback, **Space** pauses/resumes, **Left/Right** changes images, and **Escape** returns to the organizer. Pausing briefly shows a **Paused** message; playback stays paused after the message disappears. The controls are hidden initially. Move the mouse near the top edge to show the bar at the top; it stays visible while you use it and hides again when the pointer moves away. With repeat off, the slideshow holds the last image when finished; Space replays it from the beginning.
 
 The app displays images in their original proportions against a black background. Playback opens on the display containing the organizer and keeps that display awake until you exit.
 
@@ -28,7 +28,9 @@ Supported formats: JPG/JPEG, PNG, WebP, GIF, BMP, and AVIF. Files dropped into t
 
 Your image paths, chosen order, exclusions, thumbnail size, duration, and repeat setting are saved locally and restored on the next launch. Existing saved folder collections are migrated automatically.
 
-Use **Saved sequences** to keep multiple named slideshows. **Save sequence** stores the selected images in their chosen order, time per image, repeat setting, and thumbnail size. Choose a saved sequence and use **Load saved** to continue editing it, or **Play saved** to load it and start fullscreen playback. **Update selected** replaces that saved sequence with the current images and settings; later edits otherwise leave it unchanged. **Delete** removes only the saved sequence.
+Use **Saved sequences** to keep multiple named slideshows. **New sequence** creates a named empty sequence that you can fill with images later. **Save as** creates a named copy of the current images and settings. The active sequence name appears above the gallery. Adding, removing, reordering images, or changing the time per image, repeat setting, or thumbnail size automatically saves that active sequence, including when its last image is removed. The app remembers the active sequence across restarts.
+
+Choose a saved sequence and use **Load saved** to make it active for editing, or **Play saved** to load it and start fullscreen playback. Empty sequences can be loaded and edited; add an image to enable playback. **Delete** removes only the saved sequence and keeps the current images open.
 
 Saved sequences remain on this computer across app restarts and reference your original files. Keep those files at their original locations. Loading skips unavailable images and reports how many are missing; the saved sequence keeps its references so restoring those files makes them available again. If none of its images are available, the current collection stays open.
 

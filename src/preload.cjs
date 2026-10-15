@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('slideshow', {
   restoreSession: () => ipcRenderer.invoke('slideshow:restore-session'),
   listSequences: () => ipcRenderer.invoke('slideshow:list-sequences'),
   saveSequence: (request) => ipcRenderer.invoke('slideshow:save-sequence', request),
+  createSequence: (request) => ipcRenderer.invoke('slideshow:create-sequence', request),
   loadSequence: (id) => ipcRenderer.invoke('slideshow:load-sequence', id),
   deleteSequence: (id) => ipcRenderer.invoke('slideshow:delete-sequence', id),
   saveSession: (options) => ipcRenderer.invoke('slideshow:save-session', options),

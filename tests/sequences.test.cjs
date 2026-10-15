@@ -6,8 +6,9 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { addImageFiles } = require('../src/library.cjs');
-const { validateSequenceId, validateSequenceRequest, readSequenceStore, listSequences, saveSequence, loadSequence, deleteSequence } = require('../src/sequences.cjs');
+const { addImageFiles, restoreImageFiles } = require('../src/library.cjs');
+const { validateSequenceId, validateSequenceRequest, validateCreateSequenceRequest, readSequenceStore, listSequences,
+  saveSequence, createSequence, findSequence, autosaveSequence, loadSequence, deleteSequence, withSequenceRollback } = require('../src/sequences.cjs');
 
 async function fixture(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'stillframe-sequences-'));
@@ -126,7 +127,7 @@ test('sequence requests strictly validate names, IDs, image selection, settings,
   for (const malformed of [null, [], { ...valid, extra: true }, { ...valid, options: { ...valid.options, filePaths: [] } }]) {
     assert.throws(() => validateSequenceRequest(malformed), /settings/);
   }
-  for (const options of [{ orderedIds: [] }, { orderedIds: ['unknown'] }, { orderedIds: [data.library.orderedIds[0], data.library.orderedIds[0]] },
+  for (const options of [{ orderedIds: ['unknown'] }, { orderedIds: [data.library.orderedIds[0], data.library.orderedIds[0]] },
     { durationSeconds: 0 }, { durationSeconds: NaN }, { loop: 'yes' }, { thumbnailSize: 100 }]) {
     await assert.rejects(saveSequence(data.filename, request(data.library, 'Invalid', options), data.library, data.imagePaths));
   }
@@ -202,4 +203,158 @@ test('failed atomic writes retain prior snapshots and do not commit a requested 
   await deleteSequence(data.filename, saved.id);
   assert.deepEqual(await listSequences(data.filename), []);
   assert.deepEqual(await fs.readdir(path.dirname(data.filename)), ['saved-sequences.json']);
+});
+
+test('new empty sequences and empty copies load successfully while retaining their valid preferences', async (t) => {
+  const data = await fixture(t);
+  const before = await snapshot(data.sources);
+  const originalLibrary = structuredClone(data.library);
+  const created = await createSequence(data.filename, { name: '  Empty  ', settings: { durationSeconds: 11, loop: false } }, { thumbnailSize: 310 });
+  assert.equal(created.name, 'Empty');
+  assert.equal(created.imageCount, 0);
+  const loaded = await loadSequence(data.filename, created.id);
+  assert.deepEqual(loaded.library.images, []);
+  assert.deepEqual(loaded.library.orderedIds, []);
+  assert.equal(loaded.library.durationSeconds, 11);
+  assert.equal(loaded.library.loop, false);
+  assert.equal(loaded.library.thumbnailSize, 310);
+  assert.equal(loaded.missingCount, 0);
+  const copied = await saveSequence(data.filename, request(data.library, 'Empty copy', { orderedIds: [] }), data.library, data.imagePaths);
+  assert.equal(copied.imageCount, 0);
+  assert.deepEqual((await loadSequence(data.filename, copied.id)).library.orderedIds, []);
+  for (const malformed of [null, [], { name: 'X', settings: {} }, { name: 'X', settings: { durationSeconds: 1, loop: true, orderedIds: [] } },
+    { name: 'X', settings: { durationSeconds: 1, loop: true }, id: created.id },
+    { name: 'X', settings: { durationSeconds: 0, loop: true } }]) {
+    assert.throws(() => validateCreateSequenceRequest(malformed));
+  }
+  await assert.rejects(createSequence(data.filename, { name: 'empty', settings: { durationSeconds: 5, loop: true } }), /already exists/);
+  assert.deepEqual(data.library, originalLibrary);
+  assert.deepEqual(await snapshot(data.sources), before);
+});
+
+test('autosaving changes only the authoritative ID through settings, reorder, import and intentional emptying', async (t) => {
+  const data = await fixture(t);
+  const first = await saveSequence(data.filename, request(data.library, 'Active'), data.library, data.imagePaths);
+  const other = await saveSequence(data.filename, request(data.library, 'Selected elsewhere', { orderedIds: [data.library.orderedIds[1]] }), data.library, data.imagePaths);
+  const otherBefore = (await readSequenceStore(data.filename)).sequences.find((item) => item.id === other.id);
+  const active = await loadSequence(data.filename, first.id);
+  const [a, , c] = active.library.orderedIds;
+  const edited = { ...active.library, orderedIds: [c, a], durationSeconds: 8, loop: true, thumbnailSize: 260 };
+  const metadata = await autosaveSequence(data.filename, first.id, edited, active.imagePaths, active.library);
+  assert.equal(metadata.id, first.id);
+  assert.equal(metadata.imageCount, 2);
+  assert.equal(metadata.durationSeconds, 8);
+  assert.equal(metadata.loop, true);
+  assert.equal(metadata.thumbnailSize, 260);
+  assert.deepEqual((await loadSequence(data.filename, first.id)).library.orderedIds, [c, a]);
+  const newPath = path.join(data.sources, 'new.png');
+  await fs.writeFile(newPath, 'original new');
+  const imported = await addImageFiles([newPath], edited, active.imagePaths, { beforeId: a });
+  await autosaveSequence(data.filename, first.id, imported.library, imported.imagePaths, edited);
+  assert.deepEqual((await loadSequence(data.filename, first.id)).library.orderedIds, imported.library.orderedIds);
+  await autosaveSequence(data.filename, first.id, { ...imported.library, orderedIds: [] }, imported.imagePaths, imported.library);
+  assert.deepEqual((await loadSequence(data.filename, first.id)).library.orderedIds, []);
+  assert.deepEqual((await readSequenceStore(data.filename)).sequences.find((item) => item.id === other.id), otherBefore);
+});
+
+test('no-op autosaves and explicit identical saves preserve catalog bytes, timestamps and file modification time', async (t) => {
+  const data = await fixture(t);
+  const saved = await saveSequence(data.filename, request(data.library), data.library, data.imagePaths);
+  const active = await loadSequence(data.filename, saved.id);
+  const before = await fs.readFile(data.filename, 'utf8');
+  const modified = (await fs.stat(data.filename)).mtimeMs;
+  const blockedTemporaryFile = `${data.filename}.${process.pid}.tmp`;
+  await fs.mkdir(blockedTemporaryFile);
+  assert.deepEqual(await autosaveSequence(data.filename, saved.id, active.library, active.imagePaths), saved);
+  assert.deepEqual(await saveSequence(data.filename, { ...request(active.library), id: saved.id }, active.library, active.imagePaths), saved);
+  assert.equal(await fs.readFile(data.filename, 'utf8'), before);
+  assert.equal((await fs.stat(data.filename)).mtimeMs, modified);
+  assert.ok((await fs.stat(blockedTemporaryFile)).isDirectory(), 'No-op saves must not attempt a catalog replacement');
+});
+
+test('missing references follow surviving anchors during active preference, reorder, removal and import saves', async (t) => {
+  const data = await fixture(t);
+  const saved = await saveSequence(data.filename, request(data.library), data.library, data.imagePaths);
+  const [a, b, c] = data.library.orderedIds;
+  await fs.rename(data.files[1], data.files[1] + '.offline');
+  const active = await loadSequence(data.filename, saved.id);
+  const before = await fs.readFile(data.filename, 'utf8');
+  await autosaveSequence(data.filename, saved.id, active.library, active.imagePaths);
+  assert.equal(await fs.readFile(data.filename, 'utf8'), before, 'A passive missing-image save must remain a no-op');
+  const edited = { ...active.library, orderedIds: [c, a], durationSeconds: 12 };
+  await autosaveSequence(data.filename, saved.id, edited, active.imagePaths, active.library);
+  let record = (await readSequenceStore(data.filename)).sequences[0];
+  assert.deepEqual(record.filePaths, [data.imagePaths.get(b), data.imagePaths.get(c), data.imagePaths.get(a)]);
+  const removed = { ...edited, orderedIds: [a] };
+  await autosaveSequence(data.filename, saved.id, removed, active.imagePaths, edited);
+  record = (await readSequenceStore(data.filename)).sequences[0];
+  assert.deepEqual(record.filePaths, [data.imagePaths.get(b), data.imagePaths.get(a)], 'Known visible removals drop while unseen originals survive');
+  const newPath = path.join(data.sources, 'new.png');
+  await fs.writeFile(newPath, 'original new');
+  const imported = await addImageFiles([newPath], removed, active.imagePaths);
+  await autosaveSequence(data.filename, saved.id, imported.library, imported.imagePaths, removed);
+  record = (await readSequenceStore(data.filename)).sequences[0];
+  assert.deepEqual(record.filePaths, [data.imagePaths.get(b), data.imagePaths.get(a), await fs.realpath(newPath)]);
+  await fs.rename(data.files[1] + '.offline', data.files[1]);
+  const repaired = await loadSequence(data.filename, saved.id);
+  assert.deepEqual(repaired.library.orderedIds, [b, a, imported.library.orderedIds[1]]);
+  assert.equal(repaired.library.durationSeconds, 12);
+});
+
+test('all-unavailable active sequences preserve references on preference saves and still reject explicit loading', async (t) => {
+  const data = await fixture(t);
+  const saved = await saveSequence(data.filename, request(data.library), data.library, data.imagePaths);
+  const record = (await readSequenceStore(data.filename)).sequences[0];
+  await Promise.all(data.files.map((filename) => fs.rename(filename, filename + '.offline')));
+  const emptyRestore = await restoreImageFiles({ ...record, orderedIds: data.library.orderedIds });
+  assert.deepEqual(emptyRestore.library.images, []);
+  const changed = { ...emptyRestore.library, durationSeconds: 15, thumbnailSize: 300 };
+  await autosaveSequence(data.filename, saved.id, changed, emptyRestore.imagePaths, emptyRestore.library);
+  const retained = (await readSequenceStore(data.filename)).sequences[0];
+  assert.deepEqual(retained.filePaths, record.filePaths);
+  assert.equal(retained.durationSeconds, 15);
+  assert.equal(retained.thumbnailSize, 300);
+  await assert.rejects(loadSequence(data.filename, saved.id), /None of the images/);
+  await Promise.all(data.files.map((filename) => fs.rename(filename + '.offline', filename)));
+  assert.deepEqual((await loadSequence(data.filename, saved.id)).library.orderedIds, data.library.orderedIds);
+});
+
+test('stale autosave bindings detach without updating another sequence and corrupt active stores reject writes', async (t) => {
+  const data = await fixture(t);
+  const saved = await saveSequence(data.filename, request(data.library), data.library, data.imagePaths);
+  const before = await fs.readFile(data.filename, 'utf8');
+  const unknown = crypto.randomUUID();
+  assert.equal(await findSequence(data.filename, unknown), null);
+  assert.equal(await autosaveSequence(data.filename, unknown, data.library, data.imagePaths), null);
+  assert.equal(await fs.readFile(data.filename, 'utf8'), before);
+  await assert.rejects(autosaveSequence(data.filename, 'invalid', data.library, data.imagePaths), /valid saved sequence/);
+  await fs.writeFile(data.filename, 'corrupt');
+  await assert.rejects(autosaveSequence(data.filename, saved.id, data.library, data.imagePaths), /damaged or unsupported/);
+  assert.equal(await fs.readFile(data.filename, 'utf8'), 'corrupt');
+});
+
+test('an autosession failure rolls back create, autosave and delete catalog changes without changing current inputs', async (t) => {
+  const data = await fixture(t);
+  const create = { name: 'New empty', settings: { durationSeconds: 5, loop: true } };
+  await assert.rejects(withSequenceRollback(data.filename, async () => {
+    await createSequence(data.filename, create);
+    throw new Error('Autosession write failed');
+  }), /Autosession write failed/);
+  await assert.rejects(fs.stat(data.filename), { code: 'ENOENT' }, 'A failed New must not leave an orphan saved name');
+  const saved = await saveSequence(data.filename, request(data.library), data.library, data.imagePaths);
+  const active = await loadSequence(data.filename, saved.id);
+  const originalLibrary = structuredClone(active.library);
+  const before = await fs.readFile(data.filename, 'utf8');
+  for (const change of [
+    () => autosaveSequence(data.filename, saved.id, { ...active.library, orderedIds: [active.library.orderedIds[2]] }, active.imagePaths, active.library),
+    () => saveSequence(data.filename, request(active.library, 'Save as copy'), active.library, active.imagePaths),
+    () => deleteSequence(data.filename, saved.id),
+  ]) {
+    await assert.rejects(withSequenceRollback(data.filename, async () => {
+      await change();
+      throw new Error('Autosession write failed');
+    }), /Autosession write failed/);
+    assert.equal(await fs.readFile(data.filename, 'utf8'), before);
+    assert.deepEqual(active.library, originalLibrary);
+  }
 });

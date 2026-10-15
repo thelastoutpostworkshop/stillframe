@@ -12,15 +12,18 @@
     runtime: $("runtime-summary"), alert: $("alert"), alertMessage: $("alert-message"), dismiss: $("dismiss-alert"),
     status: $("save-status"), announcer: $("announcer"),
     sequenceSelect: $("sequence-select"), sequenceInfo: $("sequence-info"), sequenceStatus: $("sequence-status"),
-    saveSequence: $("save-sequence"), loadSequence: $("load-sequence"), playSequence: $("play-sequence"),
-    updateSequence: $("update-sequence"), deleteSequence: $("delete-sequence"),
+    newSequence: $("new-sequence"), saveSequence: $("save-sequence"), loadSequence: $("load-sequence"), playSequence: $("play-sequence"),
+    deleteSequence: $("delete-sequence"), activeSequenceName: $("active-sequence-name"),
     saveDialog: $("sequence-save-dialog"), saveForm: $("sequence-save-form"), sequenceName: $("sequence-name"),
+    saveDialogTitle: $("sequence-save-title"), saveDialogDescription: $("sequence-save-description"),
     nameError: $("sequence-name-error"), saveConfirm: $("sequence-save-confirm"), saveCancel: $("sequence-save-cancel"),
     deleteDialog: $("sequence-delete-dialog"), deleteName: $("sequence-delete-name"),
     deleteConfirm: $("sequence-delete-confirm"), deleteCancel: $("sequence-delete-cancel"),
   };
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   let library = null;
+  let activeSequenceId = null;
+  let libraryGeneration = 0;
   let orderedIds = [];
   let isLoading = false;
   let isLaunching = false;
@@ -42,6 +45,7 @@
   let sequencesLoading = true;
   let initialized = false;
   let deletingSequenceId = null;
+  let sequenceSaveMode = "copy";
   let externalDragDepth = 0;
   let dragInsertion = null;
   let dragPointer = null;
@@ -59,7 +63,7 @@
   }
 
   function preferencesBlocked() {
-    return !initialized || pendingSequenceOperations > 0 || sequenceModalOpen() || closeInProgress;
+    return !initialized || isLoading || pendingSequenceOperations > 0 || sequenceModalOpen() || closeInProgress;
   }
 
   function selectedSequence() {
@@ -82,12 +86,13 @@
     });
     const sequenceBlocked = blocked || isLaunching || sequencesLoading || !api || !initialized;
     const selected = selectedSequence();
-    const validCurrent = orderedIds.length > 0 && durationValue() !== null;
+    const validCurrent = durationValue() !== null;
+    controls.newSequence.disabled = sequenceBlocked || !validCurrent;
     controls.saveSequence.disabled = sequenceBlocked || !validCurrent;
     controls.sequenceSelect.disabled = sequenceBlocked || !sequences.length;
     controls.loadSequence.disabled = sequenceBlocked || !selected;
-    controls.playSequence.disabled = sequenceBlocked || !selected;
-    controls.updateSequence.disabled = sequenceBlocked || !selected || !validCurrent;
+    controls.playSequence.disabled = sequenceBlocked || !selected || selected.imageCount === 0
+      || (selected.id === activeSequenceId && orderedIds.length === 0);
     controls.deleteSequence.disabled = sequenceBlocked || !selected;
     controls.sequenceName.disabled = pendingSequenceOperations > 0;
     controls.saveConfirm.disabled = pendingSequenceOperations > 0;
@@ -113,6 +118,29 @@
     const dot = document.createElement("span");
     dot.className = "status-dot";
     controls.status.append(dot, document.createTextNode(message));
+  }
+
+  function savedStatusMessage() {
+    return activeSequenceId ? "Sequence saved automatically" : "Saved on this computer";
+  }
+
+  function refreshActiveSequenceName() {
+    const sequence = sequences.find((item) => item.id === activeSequenceId) || library?.activeSequence;
+    const name = activeSequenceId && sequence ? sequence.name : "Unnamed sequence";
+    controls.activeSequenceName.textContent = `Editing: ${name}`;
+    controls.activeSequenceName.title = `Editing: ${name}`;
+    controls.activeSequenceName.dataset.sequenceId = activeSequenceId || "";
+  }
+
+  function setActiveSequence(id, sequence = null) {
+    const nextId = typeof id === "string" ? id : null;
+    if (nextId !== activeSequenceId) libraryGeneration += 1;
+    activeSequenceId = nextId;
+    if (library) {
+      library.activeSequenceId = activeSequenceId;
+      library.activeSequence = sequence?.id === activeSequenceId ? sequence : null;
+    }
+    refreshActiveSequenceName();
   }
 
   function errorMessage(error, fallback) {
@@ -215,6 +243,9 @@
 
   function applyLibrary(next, keepPreferences = false) {
     library = normalizeLibrary(next);
+    libraryGeneration += 1;
+    setActiveSequence(library.activeSequenceId, library.activeSequence);
+    if (library.activeSequence) storeSequenceMetadata(library.activeSequence);
     orderedIds = [...library.orderedIds];
     if (!keepPreferences) {
       const duration = Number(library.durationSeconds);
@@ -227,7 +258,7 @@
     renderStates();
     refreshSummary();
     sessionDirty = false;
-    setStatus("Saved on this computer");
+    setStatus(savedStatusMessage());
   }
 
   function saveSession(immediate = false) {
@@ -241,17 +272,23 @@
     setStatus("Saving changes…");
     const enqueue = () => {
       const snapshot = { orderedIds: [...orderedIds], durationSeconds: durationValue() ?? lastValidDurationSeconds, loop: controls.loop.checked, thumbnailSize: thumbnailSizeValue() };
+      const generation = libraryGeneration;
       pendingSaves += 1;
       saveQueue = saveQueue.catch(() => {}).then(async () => {
         try {
-          await api.saveSession(snapshot);
-          if (version === savedVersion) {
+          const result = await api.saveSession(snapshot);
+          const currentGeneration = generation === libraryGeneration;
+          if (currentGeneration && result && Object.hasOwn(result, "activeSequenceId")) {
+            setActiveSequence(result.activeSequenceId, result.sequence);
+            if (result.sequence) storeSequenceMetadata(result.sequence);
+          }
+          if (currentGeneration && version === savedVersion) {
             sessionDirty = false;
-            setStatus("Saved on this computer");
+            setStatus(savedStatusMessage());
           }
           return true;
         } catch (error) {
-          if (version === savedVersion) setStatus("Changes need saving");
+          if (generation === libraryGeneration && version === savedVersion) setStatus("Changes need saving");
           showError(error, "Your preferences could not be saved. Please try again.");
           return false;
         }
@@ -407,7 +444,6 @@
         if (!await saveSession(true)) return;
         const next = normalizeLibrary(await api.addFiles(files, placement));
         applyLibrary(next, true);
-        await saveSession(true);
         showImportFeedback(next.addedCount, next.skippedCount);
       } catch (error) {
         showError(error, "These images could not be added. Please try again.");
@@ -436,7 +472,8 @@
     const sequence = selectedSequence();
     controls.sequenceInfo.textContent = sequence
       ? `${sequence.imageCount} ${sequence.imageCount === 1 ? "image" : "images"} · ${formatDuration(sequence.durationSeconds)} each · ${sequence.loop ? "Repeat" : "Play once"}`
-      : "Save your image order and settings for later.";
+      : "Choose a saved sequence to load or play.";
+    refreshActiveSequenceName();
     refreshSummary();
   }
 
@@ -464,19 +501,24 @@
       if (!api) return;
       const saved = await api.listSequences();
       if (!Array.isArray(saved)) throw new Error("Saved sequences could not be listed.");
-      sequences = saved.filter((sequence) => sequence && typeof sequence.id === "string" && typeof sequence.name === "string");
+      await initializationPromise;
+      // Restoration and live autosaves may already have supplied newer active metadata.
+      const merged = new Map(saved.filter((sequence) => sequence && typeof sequence.id === "string" && typeof sequence.name === "string").map((sequence) => [sequence.id, sequence]));
+      sequences.forEach((sequence) => merged.set(sequence.id, sequence));
+      sequences = [...merged.values()];
     } catch (error) {
       setSequenceStatus(errorMessage(error, "Saved sequences could not be listed. Please try again."), "error");
     } finally {
       sequencesLoading = false;
-      renderSavedSequences();
+      renderSavedSequences(activeSequenceId || controls.sequenceSelect.value);
     }
   }
 
-  function storeSequenceMetadata(sequence) {
+  function storeSequenceMetadata(sequence, select = false) {
     sequences = sequences.filter((item) => item.id !== sequence.id);
     sequences.push(sequence);
-    renderSavedSequences(sequence.id);
+    if (sequence.id === activeSequenceId && library) library.activeSequence = sequence;
+    renderSavedSequences(select ? sequence.id : controls.sequenceSelect.value);
   }
 
   function runSequenceOperation(operation, { loading = false, onError } = {}) {
@@ -514,9 +556,15 @@
     controls.sequenceName.setAttribute("aria-invalid", "true");
   }
 
-  function openSaveSequenceDialog() {
-    if (controls.saveSequence.disabled) return;
+  function openSaveSequenceDialog(mode = "copy") {
+    if ((mode === "empty" ? controls.newSequence : controls.saveSequence).disabled) return;
+    sequenceSaveMode = mode;
     clearDrag();
+    controls.saveDialogTitle.textContent = mode === "empty" ? "New sequence" : "Save as";
+    controls.saveDialogDescription.textContent = mode === "empty"
+      ? "Start a named sequence with an empty image lineup."
+      : "Create a named copy of your current images and settings.";
+    controls.saveConfirm.textContent = mode === "empty" ? "Create sequence" : "Save as";
     controls.sequenceName.value = "";
     controls.nameError.hidden = true;
     controls.sequenceName.setAttribute("aria-invalid", "false");
@@ -525,43 +573,55 @@
     controls.sequenceName.focus();
   }
 
-  function saveNamedSequence(update = false) {
-    if (!orderedIds.length || !validateDuration(true)) return;
-    const selected = update ? selectedSequence() : null;
-    const name = update ? selected?.name : controls.sequenceName.value.trim();
+  function saveNamedSequence() {
+    if (!validateDuration(true)) return;
+    const mode = sequenceSaveMode;
+    const name = controls.sequenceName.value.trim();
     if (!name || name.length > 80) {
-      if (!update) showSequenceNameError(!name ? "Enter a name for this sequence." : "Use a name of 80 characters or fewer.");
+      showSequenceNameError(!name ? "Enter a name for this sequence." : "Use a name of 80 characters or fewer.");
       return;
     }
-    setSequenceStatus(update ? "Updating saved sequence…" : "Saving sequence…");
+    setSequenceStatus(mode === "empty" ? "Creating empty sequence…" : "Saving sequence copy…");
     runSequenceOperation(async () => {
-      const sequence = await api.saveSequence({ name, ...(selected ? { id: selected.id } : {}), options: sequenceOptions() });
-      storeSequenceMetadata(sequence);
-      if (!update && controls.saveDialog.open) controls.saveDialog.close();
-      setSequenceStatus(`${update ? "Updated" : "Saved"} “${sequence.name}”.`);
+      let sequence;
+      if (mode === "empty") {
+        const settings = { durationSeconds: durationValue(), loop: controls.loop.checked, thumbnailSize: thumbnailSizeValue() };
+        const result = await api.createSequence({ name, settings });
+        sequence = result.sequence;
+        applyLibrary(result.library);
+        controls.feedback.hidden = true;
+        controls.alert.hidden = true;
+      } else {
+        sequence = await api.saveSequence({ name, options: sequenceOptions() });
+        setActiveSequence(sequence.id, sequence);
+        setStatus(savedStatusMessage());
+      }
+      storeSequenceMetadata(sequence, true);
+      if (controls.saveDialog.open) controls.saveDialog.close();
+      setSequenceStatus(`${mode === "empty" ? "Created" : "Now editing"} “${sequence.name}”. Changes save automatically.`);
     }, { onError: (error) => {
-      if (!update && controls.saveDialog.open) showSequenceNameError(errorMessage(error, "The sequence could not be saved. Please try again."));
+      if (controls.saveDialog.open) showSequenceNameError(errorMessage(error, "The sequence could not be saved. Please try again."));
       else showError(error, "The sequence could not be saved. Please try again.");
     } });
   }
 
   function loadNamedSequence(play = false) {
     const selected = selectedSequence();
-    if (!selected || sequenceModalOpen()) return;
+    if (!selected || sequenceModalOpen() || (play && (selected.imageCount === 0 || (selected.id === activeSequenceId && orderedIds.length === 0)))) return;
     setSequenceStatus(play ? "Opening saved slideshow…" : "Loading saved sequence…");
     runSequenceOperation(async () => {
       const result = await api.loadSequence(selected.id);
       applyLibrary(result.library);
       controls.feedback.hidden = true;
       controls.alert.hidden = true;
-      storeSequenceMetadata(result.sequence);
+      storeSequenceMetadata(result.sequence, true);
       const missing = result.missingCount;
       const message = missing > 0
         ? `Loaded “${result.sequence.name}” with ${orderedIds.length} available ${orderedIds.length === 1 ? "image" : "images"}. ${missing} original ${missing === 1 ? "file is" : "files are"} missing.`
         : `Loaded “${result.sequence.name}”.`;
       setSequenceStatus(message, missing > 0 ? "warning" : "success");
       if (missing > 0) showError(new Error(message), message);
-      if (play && !closeInProgress) await api.launch(sequenceOptions());
+      if (play && orderedIds.length && !closeInProgress) await api.launch(sequenceOptions());
     }, { loading: true });
   }
 
@@ -582,6 +642,10 @@
     setSequenceStatus("Deleting saved sequence…");
     runSequenceOperation(async () => {
       await api.deleteSequence(selected.id);
+      if (activeSequenceId === selected.id) {
+        setActiveSequence(null);
+        setStatus(savedStatusMessage());
+      }
       sequences = sequences.filter((sequence) => sequence.id !== selected.id);
       renderSavedSequences();
       if (controls.deleteDialog.open) controls.deleteDialog.close();
@@ -830,7 +894,8 @@
     saveSession(true);
   });
   controls.sequenceSelect.addEventListener("change", refreshSequenceInfo);
-  controls.saveSequence.addEventListener("click", openSaveSequenceDialog);
+  controls.newSequence.addEventListener("click", () => openSaveSequenceDialog("empty"));
+  controls.saveSequence.addEventListener("click", () => openSaveSequenceDialog("copy"));
   controls.saveForm.addEventListener("submit", (event) => { event.preventDefault(); saveNamedSequence(); });
   controls.saveCancel.addEventListener("click", () => controls.saveDialog.close());
   controls.sequenceName.addEventListener("input", () => {
@@ -839,7 +904,6 @@
   });
   controls.loadSequence.addEventListener("click", () => loadNamedSequence());
   controls.playSequence.addEventListener("click", () => loadNamedSequence(true));
-  controls.updateSequence.addEventListener("click", () => saveNamedSequence(true));
   controls.deleteSequence.addEventListener("click", openDeleteSequenceDialog);
   controls.deleteConfirm.addEventListener("click", deleteNamedSequence);
   controls.deleteCancel.addEventListener("click", () => controls.deleteDialog.close());

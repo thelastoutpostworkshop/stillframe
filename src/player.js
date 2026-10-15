@@ -10,6 +10,7 @@
   const next = document.getElementById('next');
   const toggle = document.getElementById('toggle-play');
   const progress = document.getElementById('progress');
+  const pauseCue = document.getElementById('pause-cue');
   let images = [];
   let duration = 5000;
   let loop = true;
@@ -18,6 +19,7 @@
   let ended = false;
   let loading = true;
   let timer;
+  let pauseCueTimer;
   let deadline = 0;
   let remaining = duration;
   let generation = 0;
@@ -27,6 +29,23 @@
   function clearTimer() {
     clearTimeout(timer);
     timer = undefined;
+  }
+
+  function hidePauseCue() {
+    clearTimeout(pauseCueTimer);
+    pauseCueTimer = undefined;
+    pauseCue.hidden = true;
+  }
+
+  function showPauseCue() {
+    hidePauseCue();
+    pauseCue.hidden = false;
+    pauseCueTimer = setTimeout(hidePauseCue, 1500);
+  }
+
+  function closePlayback() {
+    hidePauseCue();
+    window.slideshow.closePlayback();
   }
 
   function setControlsVisible(visible) {
@@ -64,6 +83,7 @@
 
   function finish() {
     clearTimer();
+    hidePauseCue();
     playing = false;
     ended = true;
     remaining = 0;
@@ -109,6 +129,7 @@
       message.textContent = `Could not open ${images[index].name}.\nThe file may have moved or may not be a readable image.`;
       if (failed.size === images.length) {
         playing = false;
+        hidePauseCue();
         message.textContent = 'None of these images could be opened.\nPress Escape to add other images.';
       }
       remaining = Math.min(duration, 1500);
@@ -129,6 +150,7 @@
   function togglePlayback() {
     if (!images.length) return;
     if (ended) {
+      hidePauseCue();
       playing = true;
       showSlide(0);
       return;
@@ -137,8 +159,10 @@
       if (timer) remaining = Math.max(0, deadline - performance.now());
       clearTimer();
       playing = false;
+      showPauseCue();
     } else {
       playing = true;
+      hidePauseCue();
       schedule();
     }
     updateControls();
@@ -153,10 +177,10 @@
   previous.addEventListener('click', () => advance(-1));
   next.addEventListener('click', () => advance(1));
   toggle.addEventListener('click', togglePlayback);
-  document.getElementById('exit').addEventListener('click', () => window.slideshow.closePlayback());
+  document.getElementById('exit').addEventListener('click', closePlayback);
   document.addEventListener('keydown', (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === 'Escape') window.slideshow.closePlayback();
+    if (event.key === 'Escape') closePlayback();
     else if (event.code === 'Space') { event.preventDefault(); togglePlayback(); }
     else if (event.key === 'ArrowRight') { event.preventDefault(); advance(1); }
     else if (event.key === 'ArrowLeft') { event.preventDefault(); advance(-1); }
@@ -164,6 +188,7 @@
   document.addEventListener('mousemove', handleMouseMove);
   document.addEventListener('mouseleave', () => setControlsVisible(false));
   window.addEventListener('blur', () => setControlsVisible(false));
+  window.addEventListener('beforeunload', hidePauseCue);
 
   (async () => {
     try {
@@ -175,6 +200,7 @@
       showSlide(0);
       updateProgress();
     } catch (error) {
+      hidePauseCue();
       playing = false;
       loading = false;
       toggle.disabled = true;

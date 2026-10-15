@@ -6,6 +6,9 @@ body { margin: 0; overflow: hidden; }
 #slide-image:not([src]), #slide-image[hidden] { display: none; }
 #slide-message { position: absolute; text-align: center; max-width: 600px; padding: 24px; font-size: 17px; line-height: 1.6; color: #d7dedf; background: #10181cdc; border-radius: 12px; white-space: pre-line; }
 #slide-message:empty { display: none; }
+.pause-cue { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 12px; padding: 17px 24px; background: #142024eb; border: 1px solid #ffffff24; border-radius: 14px; box-shadow: 0 12px 42px #0006; color: #f3f8f6; font-size: 22px; font-weight: 600; pointer-events: none; }
+.pause-cue[hidden] { display: none; }
+.pause-cue svg { width: 25px; height: 25px; fill: #98cfc7; }
 .controls { position: fixed; top: 26px; left: 50%; transform: translateX(-50%); display: grid; grid-template-columns: minmax(120px, 1fr) auto minmax(120px, 1fr); align-items: center; gap: 24px; width: min(1000px, calc(100% - 64px)); padding: 18px 24px 22px; background: #142024e8; border: 1px solid #ffffff24; border-radius: 16px; box-shadow: 0 16px 64px #0009; opacity: 1; transition: opacity .25s, visibility .25s; }
 body.controls-hidden { cursor: none; }
 .controls.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
