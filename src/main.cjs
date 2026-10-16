@@ -83,7 +83,7 @@ async function persistLibrary(library, imagePaths = activeImagePaths, unavailabl
   }
 }
 
-async function loadStoredLibrary() {
+async function loadStoredLibrary({ migrateLegacy = true } = {}) {
   const saved = await readSession();
   if (saved?.version === 2 && Array.isArray(saved.filePaths)) {
     const restored = await restoreImageFiles(saved);
@@ -99,7 +99,7 @@ async function loadStoredLibrary() {
     } catch {
       return restoreSequenceBinding({ library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: saved }, saved);
     }
-    await persistLibrary(restored.library, restored.imagePaths, null);
+    if (migrateLegacy) await persistLibrary(restored.library, restored.imagePaths, null);
     return restoreSequenceBinding({ ...restored, deferredUnavailableSession: null }, saved);
   }
   return restoreSequenceBinding({ library: emptyLibrary(saved), imagePaths: new Map(), deferredUnavailableSession: null }, saved);
@@ -146,8 +146,8 @@ async function persistWorkspace(library, imagePaths = activeImagePaths) {
   return activeSequenceId ? withSequenceRollback(sequencesFile(), commit) : commit();
 }
 
-async function ensureLibraryInitialized() {
-  if (!activeLibrary) commitLibraryState(await loadStoredLibrary());
+async function ensureLibraryInitialized(options) {
+  if (!activeLibrary) commitLibraryState(await loadStoredLibrary(options));
 }
 
 function authorize(event, window, expectedUrl) {
@@ -261,17 +261,18 @@ function closePlayer() {
 
 async function createPlayerWindow(options) {
   if (playerWindow && !playerWindow.isDestroyed()) playerWindow.destroy();
+  const preview = options.mode === 'preview';
   const imageById = new Map(activeLibrary.images.map((image) => [image.id, image]));
   playback = {
+    ...(preview ? { mode: 'preview' } : {}),
     images: options.orderedIds.map((id) => ({ ...imageById.get(id) })),
-    durationSeconds: options.durationSeconds,
-    loop: options.loop,
+    ...(!preview ? { durationSeconds: options.durationSeconds, loop: options.loop } : {}),
   };
   playbackImagePaths = new Map(options.orderedIds.map((id) => [id, activeImagePaths.get(id)]));
   const display = organizerWindow && !organizerWindow.isDestroyed()
     ? screen.getDisplayMatching(organizerWindow.getBounds()) : screen.getPrimaryDisplay();
   const window = new BrowserWindow({
-    title: 'Stillframe — Slideshow',
+    title: preview ? 'Stillframe — Image preview' : 'Stillframe — Slideshow',
     icon: path.join(__dirname, '..', 'assets', 'icon.ico'),
     ...display.bounds,
     backgroundColor: '#080a09',
@@ -417,6 +418,20 @@ function registerIpc() {
       const candidate = { ...activeLibrary, ...validated };
       await persistWorkspace(candidate);
       await createPlayerWindow(validated);
+      return { ok: true };
+    });
+  });
+
+  ipcMain.handle('slideshow:preview-image', (event, id) => {
+    authorize(event, organizerWindow, organizerUrl);
+    return enqueueMutation(async () => {
+      // Preview initialization must not migrate or write an existing autosession.
+      await ensureLibraryInitialized({ migrateLegacy: false });
+      if (typeof id !== 'string' || !activeLibrary.orderedIds.includes(id) || !activeImagePaths.has(id)
+        || !activeLibrary.images.some((image) => image.id === id)) {
+        throw new Error('Choose an image from the current sequence to preview.');
+      }
+      await createPlayerWindow({ mode: 'preview', orderedIds: [id] });
       return { ok: true };
     });
   });

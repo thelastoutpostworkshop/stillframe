@@ -12,6 +12,7 @@ body { margin: 0; overflow: hidden; }
 .controls { position: fixed; top: 26px; left: 50%; transform: translateX(-50%); display: grid; grid-template-columns: minmax(120px, 1fr) auto minmax(120px, 1fr); align-items: center; gap: 24px; width: min(1000px, calc(100% - 64px)); padding: 18px 24px 22px; background: #142024e8; border: 1px solid #ffffff24; border-radius: 16px; box-shadow: 0 16px 64px #0009; opacity: 1; transition: opacity .25s, visibility .25s; }
 body.controls-hidden { cursor: none; }
 .controls.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+body[data-playback-mode="preview"] #controls, body[data-playback-mode="preview"] #pause-cue { display: none; }
 .slide-details { display: flex; flex-direction: column; min-width: 0; gap: 5px; }
 #slide-counter { color: #98cfc7; font-size: 12px; font-weight: 650; letter-spacing: .8px; }
 #slide-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }

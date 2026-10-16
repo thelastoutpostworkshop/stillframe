@@ -352,6 +352,22 @@ async function holdCardDrag(application, organizer, sourceId, point) {
   await organizer.mouse.move(point.x, point.y);
 }
 
+async function dragCardBefore(application, organizer, sourceId, beforeId) {
+  const expected = await cardIds(organizer);
+  const sourceIndex = expected.indexOf(sourceId);
+  const insertionIndex = expected.indexOf(beforeId);
+  assert.ok(sourceIndex >= 0 && insertionIndex >= 0 && sourceIndex !== insertionIndex);
+  const point = await organizer.locator(`.image-card[data-image-id="${beforeId}"]`).evaluate((card) => {
+    const r = card.getBoundingClientRect(); return { x: r.x + r.width / 4, y: r.y + 80 };
+  });
+  await holdCardDrag(application, organizer, sourceId, point);
+  await assertInsertionMarker(organizer, beforeId, insertionIndex);
+  await organizer.mouse.up();
+  expected.splice(sourceIndex, 1);
+  expected.splice(insertionIndex - (sourceIndex < insertionIndex ? 1 : 0), 0, sourceId);
+  await waitForIds(organizer, expected, 'Dragging before a card must apply the indicated order');
+}
+
 async function verifyInternalGalleryReorder(application, organizer, initialOrder, dimensions) {
   const expected = [...initialOrder];
   async function point(index, side = 'left') {
@@ -612,6 +628,206 @@ async function verifyGalleryInsertion(userDataDirectory, paths, unsupportedPath)
 }
 
 
+async function verifyImagePreview(userDataDirectory, filePaths) {
+  const imageId = (file) => crypto.createHash('sha256').update(process.platform === 'win32'
+    ? path.resolve(file).toLowerCase() : path.resolve(file)).digest('hex');
+  // Put the portrait in a later row so returning from preview must retain scroll.
+  const importedPaths = [filePaths[0], ...filePaths.slice(2, 7), filePaths[1], ...filePaths.slice(7)];
+  const selectedIds = importedPaths.slice(0, -1).map(imageId);
+  const portraitId = imageId(filePaths[1]);
+  const excludedId = imageId(importedPaths.at(-1));
+  const sessionPath = path.join(userDataDirectory, 'slideshow-session.json');
+  const cataloguePath = path.join(userDataDirectory, 'saved-sequences.json');
+  let application;
+  let organizer;
+  let missingPortrait;
+  async function saved() {
+    await eventually(() => organizer.locator('#save-status').textContent(), (status) => /saved/i.test(status),
+      'Preview fixtures must finish saving their current sequence');
+  }
+  async function persistence() {
+    const result = {};
+    for (const [key, file] of [['session', sessionPath], ['catalogue', cataloguePath]]) {
+      const [contents, stat] = await Promise.all([fs.readFile(file, 'utf8'), fs.stat(file)]);
+      result[key] = { contents, modified: stat.mtimeMs };
+    }
+    return result;
+  }
+  async function workspace() {
+    return organizer.evaluate(() => ({
+      ids: [...document.querySelectorAll('.image-card')].map((card) => card.dataset.imageId),
+      scrollTop: document.getElementById('lineup').scrollTop,
+      duration: document.getElementById('duration').value, loop: document.getElementById('loop').checked,
+      size: document.getElementById('thumbnail-size').value,
+      activeId: document.getElementById('active-sequence-name').dataset.sequenceId,
+      selectedId: document.getElementById('sequence-select').value,
+    }));
+  }
+  async function assertReturned(before) {
+    await eventually(() => organizer.evaluate(() => document.hasFocus()), Boolean, 'Escape must return native focus to the organizer');
+    assert.deepEqual(await workspace(), before, 'Preview must retain gallery scroll, image order, preferences and active binding');
+    assert.equal(application.windows().length, 1, 'Closing preview must leave only its organizer');
+  }
+  async function waitPreview(player, id, dimensions) {
+    await player.waitForLoadState('domcontentloaded');
+    await eventually(() => player.locator('#slide-image').evaluate((image) => image.complete && image.naturalWidth > 0), Boolean,
+      'The preview must decode the selected original');
+    const playback = await player.evaluate(() => window.slideshow.getPlayback());
+    assert.equal(playback.mode, 'preview');
+    assert.deepEqual(playback.images.map((image) => image.id), [id], 'Preview must contain only the clicked original');
+    assert.equal(await player.locator('body').getAttribute('data-playback-mode'), 'preview');
+    assert.equal(await player.locator('body').getAttribute('data-playback-state'), 'preview');
+    assert.equal(await player.locator('#slide-image').getAttribute('src'), playback.images[0].src);
+    const fit = await player.locator('#slide-image').evaluate((image) => {
+      const r = image.getBoundingClientRect();
+      return { natural: { width: image.naturalWidth, height: image.naturalHeight }, fit: getComputedStyle(image).objectFit,
+        inside: r.x >= -1 && r.y >= -1 && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1 };
+    });
+    assert.deepEqual(fit.natural, dimensions);
+    assert.equal(fit.fit, 'contain');
+    assert.equal(fit.inside, true, 'The complete original must fit inside the fullscreen viewport');
+    await eventually(() => application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().filter((window) =>
+      window.webContents.getURL().endsWith('/player.html') && window.isVisible() && window.isFullScreen()).length),
+    (count) => count === 1, 'Preview must use a single visible native fullscreen window');
+    assert.equal(application.windows().length, 2);
+    await assertControlsHidden(player, 'Static preview must have no slideshow toolbar');
+    await assertPauseCue(player, false, 'Static preview must not show a Paused cue');
+    return playback.images[0].src;
+  }
+  async function directPreview(id) {
+    const created = application.waitForEvent('window');
+    await organizer.evaluate((imageId) => window.slideshow.previewImage(imageId), id);
+    return created;
+  }
+  try {
+    ({ application, organizer } = await launchApplication(userDataDirectory));
+    await eventually(() => organizer.locator('#new-sequence').isEnabled(), Boolean, 'Preview fixture preferences must initialize');
+    await organizer.locator('#image-files').setInputFiles(importedPaths);
+    await waitForIds(organizer, importedPaths.map(imageId), 'Preview originals must import in native-input order');
+    await organizer.locator('#duration').fill('1');
+    await organizer.locator('#loop').uncheck();
+    await setThumbnailSize(organizer, 225);
+    await organizer.locator('#save-sequence').click();
+    await organizer.locator('#sequence-name').fill('Preview originals');
+    await organizer.locator('#sequence-save-confirm').click();
+    await organizer.locator('#sequence-save-dialog').waitFor({ state: 'hidden' });
+    const sequence = (await organizer.evaluate(() => window.slideshow.listSequences()))[0];
+    assert.equal(await organizer.locator('.move-button, .move-buttons, [data-action="earlier"], [data-action="later"]').count(), 0);
+    assert.doesNotMatch(await organizer.locator('#collection-hint').textContent(), /earlier|later|arrows/i);
+
+    await organizer.locator(`.image-card[data-image-id="${excludedId}"]`).getByRole('button', { name: /^Remove / }).click();
+    await waitForIds(organizer, selectedIds, 'A single remove-button click must only remove its original');
+    await saved();
+    assert.equal(application.windows().length, 1, 'A remove-button click must not open preview');
+    const unchanged = await persistence();
+    const rejectedIds = await organizer.evaluate(async (candidates) => Promise.all(candidates.map(async (id) => {
+      try { await window.slideshow.previewImage(id); return false; } catch { return true; }
+    })), [null, '0'.repeat(64), excludedId]);
+    assert.ok(rejectedIds.every(Boolean), 'Invalid, unknown and excluded preview IDs must be rejected');
+    assert.deepEqual(await persistence(), unchanged, 'Rejected preview requests must not alter persisted workspace or catalogue');
+    assert.equal(application.windows().length, 1);
+
+    await resizeOrganizer(application, organizer, 900, 640);
+    const portrait = organizer.locator(`.image-card[data-image-id="${portraitId}"] .image-card-preview`);
+    await portrait.scrollIntoViewIfNeeded();
+    assert.ok((await workspace()).scrollTop > 0, 'The portrait preview fixture must exercise a scrolled gallery');
+    await organizer.locator('#duration').fill('0');
+    assert.equal(await organizer.locator('#launch').isDisabled(), true);
+    const beforePreview = await workspace();
+    const beforeUiPersistence = await persistence();
+    // Keep the first request pending while a second actual double-click arrives.
+    await application.evaluate(({ ipcMain }) => {
+      const channel = 'slideshow:preview-image';
+      const handler = ipcMain._invokeHandlers.get(channel);
+      const gate = { entered: false, release: null };
+      globalThis.__smokePreviewGate = gate;
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (...args) => {
+        ipcMain.removeHandler(channel); ipcMain.handle(channel, handler);
+        gate.entered = true;
+        await new Promise((resolve) => { gate.release = resolve; });
+        return handler(...args);
+      });
+    });
+    let previewWindows = 0;
+    application.on('window', () => { previewWindows += 1; });
+    const created = application.waitForEvent('window');
+    await portrait.dblclick();
+    await eventually(() => application.evaluate(() => globalThis.__smokePreviewGate.entered), Boolean,
+      'Double-clicking a thumbnail must reach preview even with an invalid slideshow duration');
+    await portrait.dblclick();
+    await application.evaluate(() => globalThis.__smokePreviewGate.release());
+    const player = await created;
+    const portraitSource = await waitPreview(player, portraitId, portraitSize);
+    assert.equal(previewWindows, 1, 'Repeated double-clicks while opening must create only one preview window');
+    const playerRejected = await player.evaluate(async (id) => {
+      try { await window.slideshow.previewImage(id); return false; } catch { return true; }
+    }, portraitId);
+    assert.equal(playerRejected, true, 'A player window must not open organizer previews');
+    const viewport = await player.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+    await player.mouse.move(viewport.width / 2, 12);
+    await assertControlsHidden(player, 'Moving to the top must not reveal controls in static preview');
+    for (const key of ['Space', 'ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown']) await player.keyboard.press(key);
+    await assertPauseCue(player, false, 'Preview keyboard input must not pause or display a cue');
+    await player.waitForTimeout(2200); // Longer than two intervals of the saved 1-second slideshow.
+    assert.equal(await player.locator('body').getAttribute('data-playback-state'), 'preview');
+    assert.equal(await player.locator('body').getAttribute('data-slide-index'), '0');
+    assert.equal(await player.locator('#slide-image').getAttribute('src'), portraitSource);
+    assert.equal(await player.locator('#slide-message').textContent(), '');
+    await assertControlsHidden(player, 'Static preview must remain free of slideshow controls');
+    await assertPauseCue(player, false, 'Static preview must remain free of pause feedback');
+    await player.screenshot({ path: path.join(artifactDirectory, 'image-preview-smoke.png') });
+    await escapePlayer(player, application);
+    await assertReturned(beforePreview);
+    const afterUiPersistence = await persistence();
+    assert.equal(afterUiPersistence.session.contents, beforeUiPersistence.session.contents);
+    assert.equal(afterUiPersistence.catalogue.contents, beforeUiPersistence.catalogue.contents);
+    assert.equal((await organizer.evaluate(() => window.slideshow.listSequences()))[0].id, sequence.id);
+
+    await organizer.locator('#duration').fill('1');
+    await organizer.locator('#duration').blur();
+    await saved();
+    const beforeDirect = await persistence();
+    const beforeDirectWorkspace = await workspace();
+    const nextPreview = await directPreview(imageId(filePaths[0]));
+    await waitPreview(nextPreview, imageId(filePaths[0]), fixtureSize);
+    await escapePlayer(nextPreview, application);
+    await assertReturned(beforeDirectWorkspace);
+    assert.deepEqual(await persistence(), beforeDirect, 'The preview API must not write session/catalogue bytes or timestamps');
+
+    missingPortrait = filePaths[1] + '.preview-smoke-unavailable';
+    await fs.rename(filePaths[1], missingPortrait);
+    await application.evaluate(({ session }) => session.defaultSession.clearCache());
+    const beforeMissing = await workspace();
+    const missingPreview = await directPreview(portraitId);
+    await missingPreview.waitForLoadState('domcontentloaded');
+    await eventually(() => missingPreview.locator('#slide-message').textContent(),
+      (message) => /could not open/i.test(message) && /escape/i.test(message), 'A moved original must show a readable preview error and Escape guidance');
+    await assertControlsHidden(missingPreview, 'A missing-original preview must keep playback controls hidden');
+    await escapePlayer(missingPreview, application);
+    await assertReturned(beforeMissing);
+    assert.deepEqual(await persistence(), beforeDirect);
+    await fs.rename(missingPortrait, filePaths[1]); missingPortrait = null;
+    const repaired = await directPreview(portraitId);
+    await waitPreview(repaired, portraitId, portraitSize);
+    await escapePlayer(repaired, application);
+    await assertReturned(beforeMissing);
+    assert.equal(previewWindows, 4, 'Repeated normal, missing and repaired previews must each open one window');
+    assert.deepEqual(await persistence(), beforeDirect);
+    await closeOrganizerNormally(application, organizer); application = undefined;
+    await assertNoThumbnails(userDataDirectory);
+  } catch (error) {
+    if (organizer && !organizer.isClosed()) await organizer.screenshot({ path: path.join(artifactDirectory, 'image-preview-smoke-failure.png') }).catch(() => {});
+    throw error;
+  } finally {
+    if (missingPortrait) await fs.rename(missingPortrait, filePaths[1]);
+    if (application) {
+      await application.evaluate(() => globalThis.__smokePreviewGate?.release?.()).catch(() => {});
+      await application.close().catch(() => {});
+    }
+  }
+}
+
 async function verifySavedSequences(userDataDirectory, filePaths) {
   const ids = filePaths.map((file) => crypto.createHash('sha256').update(process.platform === 'win32'
     ? path.resolve(file).toLowerCase() : path.resolve(file)).digest('hex'));
@@ -742,8 +958,7 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     await assertActive([], { durationSeconds: 5, loop: true, thumbnailSize: 220 }, first);
     await organizer.locator('#image-files').setInputFiles(filePaths.slice(0, 3));
     await waitForIds(organizer, ids.slice(0, 3), 'Adding files to an empty named sequence must populate it');
-    await organizer.locator(`.image-card[data-image-id="${ids[2]}"] [data-action="earlier"]`).click();
-    await organizer.locator(`.image-card[data-image-id="${ids[2]}"] [data-action="earlier"]`).click();
+    await dragCardBefore(application, organizer, ids[2], ids[0]);
     const firstOrder = [ids[2], ids[0], ids[1]];
     await preferences(firstSettings);
     await restart(); // Pending reorder and range-input debounce must be flushed on close.
@@ -757,7 +972,7 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     await assertActive(firstOrder, firstSettings, second);
     assert.deepEqual((await store()).sequences.find((item) => item.id === first.id), firstRecord);
     await remove(ids[0]);
-    await organizer.locator(`.image-card[data-image-id="${ids[1]}"] [data-action="earlier"]`).click();
+    await dragCardBefore(application, organizer, ids[1], ids[2]);
     await organizer.locator('#image-files').setInputFiles([filePaths[3]]);
     const secondOrder = [ids[1], ids[2], ids[3]];
     await waitForIds(organizer, secondOrder, 'An import must append to the active copy');
@@ -809,6 +1024,7 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     const playerAccess = await player.evaluate(async ({ savedId, options }) => Promise.all([
       () => window.slideshow.listSequences(), () => window.slideshow.loadSequence(savedId),
       () => window.slideshow.deleteSequence(savedId), () => window.slideshow.saveSequence({ name: 'Player must not save', options }),
+      () => window.slideshow.previewImage(options.orderedIds[0]),
       () => window.slideshow.createSequence({ name: 'Player must not create', settings: {
         durationSeconds: options.durationSeconds, loop: options.loop, thumbnailSize: options.thumbnailSize,
       } }),
@@ -920,7 +1136,7 @@ async function verifySavedSequences(userDataDirectory, filePaths) {
     assert.equal(await fs.readFile(cataloguePath, 'utf8'), passiveCatalogue, 'Passive close/reopen must not discard missing references or change catalogue timestamps');
     await preferences(recoverySettings);
     await record(first, [filePaths[2], filePaths[0], filePaths[1]], recoverySettings);
-    await organizer.locator(`.image-card[data-image-id="${ids[1]}"] [data-action="earlier"]`).click();
+    await dragCardBefore(application, organizer, ids[1], ids[2]);
     await record(first, [filePaths[0], filePaths[1], filePaths[2]], recoverySettings);
     await remove(ids[2]);
     await record(first, [filePaths[0], filePaths[1]], recoverySettings);
@@ -1196,6 +1412,7 @@ async function main() {
   const unavailableUserDataDirectory = path.join(temporaryDirectory, 'unavailable-user-data');
   const placementUserDataDirectory = path.join(temporaryDirectory, 'placement-user-data');
   const sequenceUserDataDirectory = path.join(temporaryDirectory, 'sequence-user-data');
+  const previewUserDataDirectory = path.join(temporaryDirectory, 'preview-user-data');
   let application;
   let organizer;
   try {
@@ -1305,11 +1522,13 @@ async function main() {
     await organizer.locator('#reset-order').click();
     const naturalIds = [primaryIds[0], secondaryId, primaryIds[1], primaryIds[2]];
     assert.deepEqual(await cardIds(organizer), naturalIds, 'Reset must restore natural filename order with stable ties');
-    for (const index of [3, 2, 1]) {
-      await organizer.locator('.image-card').nth(index).getByRole('button', { name: /earlier/i }).click();
-    }
+    assert.equal(await organizer.locator('.move-button, .move-buttons, [data-action="earlier"], [data-action="later"]').count(), 0,
+      'Workspace reordering must use dragging without earlier/later buttons');
+    assert.doesNotMatch(await organizer.locator('#collection-hint').textContent(), /earlier|later|arrows/i,
+      'The workspace hint must describe the available drag interaction');
+    await dragCardBefore(application, organizer, primaryIds[2], primaryIds[0]);
     const chosenIds = [primaryIds[2], ...naturalIds.slice(0, 3)];
-    assert.deepEqual(await cardIds(organizer), chosenIds, 'Move buttons must change actual playback order');
+    assert.deepEqual(await cardIds(organizer), chosenIds, 'Dragging must change actual playback order');
     await assertThumbnailSize(organizer, 225, selectedDimensions);
     await organizer.locator('#duration').fill('0');
     assert.equal(await organizer.locator('#launch').isDisabled(), true, 'Invalid duration must prevent launch');
@@ -1410,7 +1629,7 @@ async function main() {
     // Close before the debounced save runs; removals, moves, and duration must flush.
     const excludedId = chosenIds[1];
     await organizer.locator('.image-card').nth(1).getByRole('button', { name: /^Remove / }).click();
-    await organizer.locator('.image-card').nth(2).getByRole('button', { name: /earlier/i }).click();
+    await dragCardBefore(application, organizer, chosenIds[3], chosenIds[2]);
     const survivingIds = [chosenIds[0], chosenIds[3], chosenIds[2]];
     assert.deepEqual(await cardIds(organizer), survivingIds);
     await organizer.locator('#duration').fill('2.5');
@@ -1461,6 +1680,7 @@ async function main() {
     await assertNoThumbnails(userDataDirectory);
     await verifyGalleryInsertion(placementUserDataDirectory, placementPaths, unsupportedPath);
     await verifySavedSequences(sequenceUserDataDirectory, placementPaths.slice(0, 4));
+    await verifyImagePreview(previewUserDataDirectory, placementPaths);
 
     // Existing folder sessions migrate once without reintroducing excluded files.
     await fs.mkdir(legacyUserDataDirectory);
@@ -1534,7 +1754,7 @@ async function main() {
     await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: sequence selection-autoload/queued-save switching/failed-choice retry/unnamed placeholder/active autosave/Newempty/SaveAscopy/emptyreload/delete-detach/directPlay/duplicate validation/close durability/rollback/missing-reference merge and repair/player authorization; native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag/buttons/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, brief keyboard-and-button Paused cue/auto-hide/resume-cancel, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: static original fullscreen preview/doubleclick-singlewindow/invalid-duration/keyboard-inert/Escape-scroll-focus-recovery/readonly-persistence/missing-file-repair/API-authorization; sequence selection-autoload/queued-save switching/failed-choice retry/unnamed placeholder/active autosave/Newempty/SaveAscopy/emptyreload/delete-detach/directPlay/duplicate validation/close durability/rollback/missing-reference merge and repair/player authorization; native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag-only reordering/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, brief keyboard-and-button Paused cue/auto-hide/resume-cancel, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

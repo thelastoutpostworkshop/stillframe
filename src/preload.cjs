@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('slideshow', {
   deleteSequence: (id) => ipcRenderer.invoke('slideshow:delete-sequence', id),
   saveSession: (options) => ipcRenderer.invoke('slideshow:save-session', options),
   launch: (options) => ipcRenderer.invoke('slideshow:launch', options),
+  previewImage: (id) => ipcRenderer.invoke('slideshow:preview-image', id),
   getPlayback: () => ipcRenderer.invoke('slideshow:get-playback'),
   closePlayback: () => ipcRenderer.invoke('slideshow:close-playback'),
 });

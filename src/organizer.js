@@ -78,11 +78,9 @@
     controls.loop.disabled = preferencesBlocked();
     controls.thumbnailSize.disabled = preferencesBlocked();
     controls.dropZone.setAttribute("aria-busy", String(isLoading || pendingSequenceOperations > 0));
-    controls.lineup.querySelectorAll(".image-card").forEach((card, index) => {
+    controls.lineup.querySelectorAll(".image-card").forEach((card) => {
       card.draggable = !blocked;
       card.querySelector(".remove-image").disabled = blocked;
-      card.querySelector('[data-action="earlier"]').disabled = blocked || index === 0;
-      card.querySelector('[data-action="later"]').disabled = blocked || index === orderedIds.length - 1;
     });
     const sequenceBlocked = blocked || isLaunching || sequencesLoading || !api || !initialized;
     const selected = selectedSequence();
@@ -299,7 +297,7 @@
     return Promise.resolve(true);
   }
 
-  function moveImage(id, targetIndex, focusDirection) {
+  function moveImage(id, targetIndex) {
     if (editingBlocked()) return;
     const from = orderedIds.indexOf(id);
     if (from === -1 || targetIndex < 0 || targetIndex >= orderedIds.length || from === targetIndex) return;
@@ -310,11 +308,6 @@
     saveSession();
     const image = library.images.find((item) => item.id === id);
     announce(`${image.name} moved to position ${targetIndex + 1} of ${orderedIds.length}.`);
-    if (focusDirection) {
-      const card = [...controls.lineup.children].find((item) => item.dataset.imageId === id);
-      const button = card?.querySelector(`[data-action="${focusDirection}"]`);
-      (button && !button.disabled ? button : card?.querySelector(".remove-image"))?.focus();
-    }
   }
 
   function removeImage(id) {
@@ -332,20 +325,6 @@
     else controls.addImages.focus();
   }
 
-  function createMoveButton(image, index, direction) {
-    const earlier = direction === "earlier";
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "move-button";
-    button.dataset.action = direction;
-    button.setAttribute("aria-label", `Move ${image.name} ${direction}`);
-    button.title = `Move ${direction}`;
-    button.disabled = editingBlocked() || (earlier ? index === 0 : index === orderedIds.length - 1);
-    button.append(icon(earlier ? "left" : "right"));
-    button.addEventListener("click", () => moveImage(image.id, index + (earlier ? -1 : 1), direction));
-    return button;
-  }
-
   function renderCards() {
     const imageById = new Map(library?.images.map((item) => [item.id, item]) || []);
     const fragment = document.createDocumentFragment();
@@ -359,6 +338,7 @@
       card.setAttribute("aria-label", `Image ${index + 1} of ${orderedIds.length}: ${image.name}`);
       const preview = document.createElement("div");
       preview.className = "image-card-preview";
+      preview.title = "Double-click to view fullscreen. Press Escape to return.";
       const originalImage = document.createElement("img");
       originalImage.src = image.src;
       originalImage.alt = image.name;
@@ -395,12 +375,14 @@
       grip.className = "card-grip";
       grip.setAttribute("aria-hidden", "true");
       grip.append(icon("grip"), document.createTextNode("Drag to move"));
-      const moves = document.createElement("div");
-      moves.className = "move-buttons";
-      moves.append(createMoveButton(image, index, "earlier"), createMoveButton(image, index, "later"));
-      actions.append(grip, moves);
+      actions.append(grip);
       details.append(name, actions);
       card.append(preview, details);
+      card.addEventListener("dblclick", (event) => {
+        if (event.target.closest("button")) return;
+        event.preventDefault();
+        openImagePreview(id);
+      });
       card.addEventListener("dragstart", (event) => {
         if (editingBlocked() || event.target.closest("button")) { event.preventDefault(); return; }
         clearDrag();
@@ -772,6 +754,16 @@
     controls.lineup.querySelectorAll(".dragging").forEach((card) => card.classList.remove("dragging"));
     controls.dropZone.classList.remove("is-dragging-over");
     document.body.classList.remove("receiving-files");
+  }
+
+  function openImagePreview(id) {
+    if (!api || editingBlocked() || isLaunching || !orderedIds.includes(id)) return;
+    controls.alert.hidden = true;
+    runSequenceOperation(async () => {
+      if (!closeInProgress) await api.previewImage(id);
+    }, { onError: (error) => {
+      showError(error, "This image could not be opened. Please try again.");
+    } });
   }
 
   async function launch() {
