@@ -668,16 +668,26 @@ async function verifyImagePreview(userDataDirectory, filePaths) {
     assert.deepEqual(await workspace(), before, 'Preview must retain gallery scroll, image order, preferences and active binding');
     assert.equal(application.windows().length, 1, 'Closing preview must leave only its organizer');
   }
-  async function waitPreview(player, id, dimensions) {
+  async function waitPreviewSlide(player, position, expectedIds = selectedIds) {
+    const playback = await player.evaluate(() => window.slideshow.getPlayback());
+    assert.equal(playback.images[position].id, expectedIds[position]);
+    const source = playback.images[position].src;
+    await eventually(() => player.locator('#slide-image').evaluate((image, expected) => (
+      image.getAttribute('src') === expected.source && image.complete && image.naturalWidth > 0 && !image.hidden
+      && document.body.dataset.slideIndex === String(expected.position) && document.body.dataset.playbackState === 'preview'
+    ), { source, position }), Boolean, 'Preview navigation must display the expected original in sequence order');
+    assert.equal(await player.locator('#slide-message').textContent(), '');
+    return source;
+  }
+  async function waitPreview(player, id, dimensions, expectedIds = selectedIds) {
     await player.waitForLoadState('domcontentloaded');
-    await eventually(() => player.locator('#slide-image').evaluate((image) => image.complete && image.naturalWidth > 0), Boolean,
-      'The preview must decode the selected original');
     const playback = await player.evaluate(() => window.slideshow.getPlayback());
     assert.equal(playback.mode, 'preview');
-    assert.deepEqual(playback.images.map((image) => image.id), [id], 'Preview must contain only the clicked original');
+    assert.deepEqual(playback.images.map((image) => image.id), expectedIds, 'Preview must contain the active sequence in its current order');
+    assert.equal(playback.startIndex, expectedIds.indexOf(id), 'Preview must start at the clicked image');
+    const source = await waitPreviewSlide(player, playback.startIndex, expectedIds);
     assert.equal(await player.locator('body').getAttribute('data-playback-mode'), 'preview');
     assert.equal(await player.locator('body').getAttribute('data-playback-state'), 'preview');
-    assert.equal(await player.locator('#slide-image').getAttribute('src'), playback.images[0].src);
     const fit = await player.locator('#slide-image').evaluate((image) => {
       const r = image.getBoundingClientRect();
       return { natural: { width: image.naturalWidth, height: image.naturalHeight }, fit: getComputedStyle(image).objectFit,
@@ -692,7 +702,7 @@ async function verifyImagePreview(userDataDirectory, filePaths) {
     assert.equal(application.windows().length, 2);
     await assertControlsHidden(player, 'Static preview must have no slideshow toolbar');
     await assertPauseCue(player, false, 'Static preview must not show a Paused cue');
-    return playback.images[0].src;
+    return source;
   }
   async function directPreview(id) {
     const created = application.waitForEvent('window');
@@ -717,6 +727,9 @@ async function verifyImagePreview(userDataDirectory, filePaths) {
 
     await organizer.locator(`.image-card[data-image-id="${excludedId}"]`).getByRole('button', { name: /^Remove / }).click();
     await waitForIds(organizer, selectedIds, 'A single remove-button click must only remove its original');
+    await organizer.locator('.image-card').first().scrollIntoViewIfNeeded();
+    await dragCardBefore(application, organizer, selectedIds[1], selectedIds[0]);
+    selectedIds.unshift(selectedIds.splice(1, 1)[0]);
     await saved();
     assert.equal(application.windows().length, 1, 'A remove-button click must not open preview');
     const unchanged = await persistence();
@@ -767,11 +780,20 @@ async function verifyImagePreview(userDataDirectory, filePaths) {
     const viewport = await player.evaluate(() => ({ width: innerWidth, height: innerHeight }));
     await player.mouse.move(viewport.width / 2, 12);
     await assertControlsHidden(player, 'Moving to the top must not reveal controls in static preview');
-    for (const key of ['Space', 'ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown']) await player.keyboard.press(key);
+    const portraitIndex = selectedIds.indexOf(portraitId);
+    await player.keyboard.press('ArrowRight');
+    await waitPreviewSlide(player, portraitIndex + 1);
+    await player.keyboard.press('ArrowLeft');
+    await waitPreviewSlide(player, portraitIndex);
+    await player.keyboard.press('ArrowLeft');
+    await waitPreviewSlide(player, portraitIndex - 1);
+    await player.keyboard.press('ArrowRight');
+    await waitPreviewSlide(player, portraitIndex);
+    for (const key of ['Space', 'ArrowUp', 'ArrowDown', 'Control+ArrowRight', 'Alt+ArrowLeft']) await player.keyboard.press(key);
     await assertPauseCue(player, false, 'Preview keyboard input must not pause or display a cue');
     await player.waitForTimeout(2200); // Longer than two intervals of the saved 1-second slideshow.
     assert.equal(await player.locator('body').getAttribute('data-playback-state'), 'preview');
-    assert.equal(await player.locator('body').getAttribute('data-slide-index'), '0');
+    assert.equal(await player.locator('body').getAttribute('data-slide-index'), String(portraitIndex));
     assert.equal(await player.locator('#slide-image').getAttribute('src'), portraitSource);
     assert.equal(await player.locator('#slide-message').textContent(), '');
     await assertControlsHidden(player, 'Static preview must remain free of slideshow controls');
@@ -786,11 +808,21 @@ async function verifyImagePreview(userDataDirectory, filePaths) {
 
     await organizer.locator('#duration').fill('1');
     await organizer.locator('#duration').blur();
+    await organizer.locator('#loop').check();
     await saved();
     const beforeDirect = await persistence();
     const beforeDirectWorkspace = await workspace();
-    const nextPreview = await directPreview(imageId(filePaths[0]));
-    await waitPreview(nextPreview, imageId(filePaths[0]), fixtureSize);
+    const nextPreview = await directPreview(selectedIds[0]);
+    await waitPreview(nextPreview, selectedIds[0], fixtureSize);
+    await nextPreview.keyboard.press('ArrowLeft');
+    await waitPreviewSlide(nextPreview, 0);
+    for (let position = 1; position < selectedIds.length; position += 1) await nextPreview.keyboard.press('ArrowRight');
+    await waitPreviewSlide(nextPreview, selectedIds.length - 1);
+    await nextPreview.keyboard.press('ArrowRight');
+    await waitPreviewSlide(nextPreview, selectedIds.length - 1);
+    await nextPreview.keyboard.press('ArrowLeft');
+    await waitPreviewSlide(nextPreview, selectedIds.length - 2);
+    await assertControlsHidden(nextPreview, 'Preview navigation must keep slideshow controls hidden even when Repeat is enabled');
     await escapePlayer(nextPreview, application);
     await assertReturned(beforeDirectWorkspace);
     assert.deepEqual(await persistence(), beforeDirect, 'The preview API must not write session/catalogue bytes or timestamps');
@@ -804,6 +836,13 @@ async function verifyImagePreview(userDataDirectory, filePaths) {
     await eventually(() => missingPreview.locator('#slide-message').textContent(),
       (message) => /could not open/i.test(message) && /escape/i.test(message), 'A moved original must show a readable preview error and Escape guidance');
     await assertControlsHidden(missingPreview, 'A missing-original preview must keep playback controls hidden');
+    await missingPreview.keyboard.press('ArrowRight');
+    await waitPreviewSlide(missingPreview, portraitIndex + 1);
+    await missingPreview.keyboard.press('ArrowLeft');
+    await eventually(() => missingPreview.locator('#slide-message').textContent(),
+      (message) => /could not open/i.test(message), 'Navigating back to an unavailable original must show its error');
+    await missingPreview.keyboard.press('ArrowLeft');
+    await waitPreviewSlide(missingPreview, portraitIndex - 1);
     await escapePlayer(missingPreview, application);
     await assertReturned(beforeMissing);
     assert.deepEqual(await persistence(), beforeDirect);
@@ -814,6 +853,23 @@ async function verifyImagePreview(userDataDirectory, filePaths) {
     await assertReturned(beforeMissing);
     assert.equal(previewWindows, 4, 'Repeated normal, missing and repaired previews must each open one window');
     assert.deepEqual(await persistence(), beforeDirect);
+    for (const id of selectedIds.slice(1)) {
+      await organizer.locator(`.image-card[data-image-id="${id}"]`).getByRole('button', { name: /^Remove / }).click();
+    }
+    const singleIds = selectedIds.slice(0, 1);
+    await waitForIds(organizer, singleIds, 'The single-image preview fixture must contain one selected original');
+    await saved();
+    const beforeSingle = await workspace();
+    const beforeSinglePersistence = await persistence();
+    const singlePreview = await directPreview(singleIds[0]);
+    await waitPreview(singlePreview, singleIds[0], fixtureSize, singleIds);
+    for (const key of ['ArrowLeft', 'ArrowRight', 'ArrowRight', 'ArrowLeft', 'Space']) await singlePreview.keyboard.press(key);
+    await waitPreviewSlide(singlePreview, 0, singleIds);
+    await assertPauseCue(singlePreview, false, 'A single-image preview must remain static after keyboard navigation');
+    await escapePlayer(singlePreview, application);
+    await assertReturned(beforeSingle);
+    assert.equal(previewWindows, 5, 'Single-image navigation must retain its existing fullscreen window');
+    assert.deepEqual(await persistence(), beforeSinglePersistence);
     await closeOrganizerNormally(application, organizer); application = undefined;
     await assertNoThumbnails(userDataDirectory);
   } catch (error) {
@@ -1754,7 +1810,7 @@ async function main() {
     await assertNoThumbnails(unavailableUserDataDirectory);
     assert.deepEqual(await snapshotDirectory(sourceDirectory), sourceBefore, 'Original directories, file hashes, and modification times must remain unchanged; no thumbnail files may be created');
 
-    console.log('Electron smoke passed: static original fullscreen preview/doubleclick-singlewindow/invalid-duration/keyboard-inert/Escape-scroll-focus-recovery/readonly-persistence/missing-file-repair/API-authorization; sequence selection-autoload/queued-save switching/failed-choice retry/unnamed placeholder/active autosave/Newempty/SaveAscopy/emptyreload/delete-detach/directPlay/duplicate validation/close durability/rollback/missing-reference merge and repair/player authorization; native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag-only reordering/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, brief keyboard-and-button Paused cue/auto-hide/resume-cancel, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
+    console.log('Electron smoke passed: original fullscreen preview/doubleclick-singlewindow/invalid-duration/ordered-keyboard-navigation/bounded-repeat/single-image/Escape-scroll-focus-recovery/readonly-persistence/missing-file-navigation-repair/API-authorization; sequence selection-autoload/queued-save switching/failed-choice retry/unnamed placeholder/active autosave/Newempty/SaveAscopy/emptyreload/delete-detach/directPlay/duplicate validation/close durability/rollback/missing-reference merge and repair/player authorization; native file input/positioned external drops/shared internal insertion marker/half-gap-wrapped-end positions/no-shift/edge autoscroll/cancel/persistence, mixed-aspect originals, dedup/skips, drag-only reordering/reset, live fixed thumbnail sizing/empty-profile and immediate-close persistence/startup restore guard, native window dimensions/maximize/minimize/immediate-quit persistence, hidden top controls/reveal/hover/click, brief keyboard-and-button Paused cue/auto-hide/resume-cancel, duration/fullscreen/pause/navigation/loop/end/Escape, missing-image recovery, exclusions/re-drop persistence, migration, and no original/thumbnail writes.');
     console.log('Visual checkpoints: ' + artifactDirectory);
   } catch (error) {
     if (organizer && !organizer.isClosed()) {

@@ -4,7 +4,7 @@ A Windows Electron app for arranging images and playing them fullscreen.
 
 ## Run the app
 
-Run `dist/Stillframe-1.6.0-x64-portable.exe` to open the app without installation.
+Run `dist/Stillframe-1.6.1-x64-portable.exe` to open the app without installation.
 
 The Windows x64 portable build is unsigned.
 
@@ -18,7 +18,7 @@ The Windows x64 portable build is unsigned.
 
 The thumbnail gallery uses the available window area. Every card stays the same size. Use **Thumbnail size** above the gallery to choose a width from 160 to 360 pixels; your choice is saved and restored on the next launch, even before adding images. Larger collections scroll inside the gallery while the launch controls stay visible.
 
-Double-click an image thumbnail to view that single original image fullscreen. It stays on screen until you press **Escape** to return to the workspace, with your sequence order and settings preserved.
+Double-click an image thumbnail to view it fullscreen. Use **Left/Right Arrow** to view the previous or next image in the current sequence. Navigation stops at the first and last images. Images stay on screen until you navigate or press **Escape** to return to the workspace, with your sequence order and settings preserved.
 
 The app remembers the organizer window's size and whether it was maximized. Your next launch restores that size, adjusted to fit the current screen when needed.
 

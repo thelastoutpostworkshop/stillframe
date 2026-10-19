@@ -264,7 +264,7 @@ async function createPlayerWindow(options) {
   const preview = options.mode === 'preview';
   const imageById = new Map(activeLibrary.images.map((image) => [image.id, image]));
   playback = {
-    ...(preview ? { mode: 'preview' } : {}),
+    ...(preview ? { mode: 'preview', startIndex: options.startIndex } : {}),
     images: options.orderedIds.map((id) => ({ ...imageById.get(id) })),
     ...(!preview ? { durationSeconds: options.durationSeconds, loop: options.loop } : {}),
   };
@@ -431,7 +431,11 @@ function registerIpc() {
         || !activeLibrary.images.some((image) => image.id === id)) {
         throw new Error('Choose an image from the current sequence to preview.');
       }
-      await createPlayerWindow({ mode: 'preview', orderedIds: [id] });
+      await createPlayerWindow({
+        mode: 'preview',
+        orderedIds: [...activeLibrary.orderedIds],
+        startIndex: activeLibrary.orderedIds.indexOf(id),
+      });
       return { ok: true };
     });
   });

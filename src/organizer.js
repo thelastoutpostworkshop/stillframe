@@ -338,7 +338,7 @@
       card.setAttribute("aria-label", `Image ${index + 1} of ${orderedIds.length}: ${image.name}`);
       const preview = document.createElement("div");
       preview.className = "image-card-preview";
-      preview.title = "Double-click to view fullscreen. Press Escape to return.";
+      preview.title = "Double-click to view fullscreen. Use Left/Right arrows to change images. Press Escape to return.";
       const originalImage = document.createElement("img");
       originalImage.src = image.src;
       originalImage.alt = image.name;
