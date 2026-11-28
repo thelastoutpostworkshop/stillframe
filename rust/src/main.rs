@@ -174,6 +174,61 @@ fn notice_badge(ui: &mut egui::Ui, text: &str) {
         });
 }
 
+fn saved_sequence_row(
+    ui: &mut egui::Ui,
+    sequence: &state::Sequence,
+    active: bool,
+) -> egui::Response {
+    let count = sequence.file_paths.len();
+    let count = if count == 1 {
+        "1 image".to_owned()
+    } else {
+        format!("{count} images")
+    };
+    let label = if active {
+        format!("{}, {count}, active", sequence.name)
+    } else {
+        format!("{}, {count}", sequence.name)
+    };
+
+    ui.push_id(&sequence.id, |ui| {
+        let marker = egui::Id::new("active-sequence-marker");
+        let mut button = egui::Button::selectable(
+            active,
+            (egui::Atom::custom(marker, [11.0, 11.0]), &sequence.name),
+        )
+        .min_size(egui::vec2(ui.available_width(), 32.0))
+        .truncate()
+        .right_text(RichText::new(&count).small().color(MUTED));
+        if active {
+            button = button.fill(Color32::from_rgb(217, 239, 229));
+        }
+        let layout = button.atom_ui(ui);
+        if active && let Some(rect) = layout.rect(marker) {
+            let center = rect.center();
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-4.0, 0.0),
+                    center + egui::vec2(-1.0, 3.0),
+                    center + egui::vec2(4.0, -3.0),
+                ],
+                egui::Stroke::new(1.6_f32, TEAL),
+            ));
+        }
+        let row = layout.response;
+        row.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                row.enabled(),
+                active,
+                &label,
+            )
+        });
+        row.on_hover_text(label)
+    })
+    .inner
+}
+
 enum NameAction {
     New,
     Copy,
@@ -206,6 +261,7 @@ enum Dialog {
 
 struct Stillframe {
     workspace: Workspace,
+    last_list_active: Option<String>,
     gallery: Gallery,
     gallery_images: Vec<state::Image>,
     images: ImageCache,
@@ -235,6 +291,7 @@ impl Stillframe {
         let gallery_images = workspace.ordered_images().cloned().collect();
         Self {
             workspace,
+            last_list_active: None,
             gallery: Gallery::default(),
             gallery_images,
             images: ImageCache::default(),
@@ -364,6 +421,44 @@ impl Stillframe {
         }
     }
 
+    fn saved_sequence_list(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let reveal_active = self.last_list_active != self.workspace.active_sequence_id;
+        if reveal_active {
+            self.last_list_active
+                .clone_from(&self.workspace.active_sequence_id);
+        }
+        if self.workspace.sequences.is_empty() {
+            ui.label(RichText::new("No saved sequences yet").color(MUTED));
+            return None;
+        }
+
+        ui.scope(|ui| {
+            ui.spacing_mut().scroll.floating = false;
+            egui::ScrollArea::vertical()
+                .id_salt("saved-sequence-list")
+                .max_height(180.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let mut selected = None;
+                    for sequence in &self.workspace.sequences {
+                        let active =
+                            self.workspace.active_sequence_id.as_ref() == Some(&sequence.id);
+                        let row = saved_sequence_row(ui, sequence, active);
+                        if (active && reveal_active) || row.gained_focus() {
+                            row.scroll_to_me(None);
+                        }
+                        if row.clicked() {
+                            selected = Some(sequence.id.clone());
+                        }
+                    }
+                    selected
+                })
+                .inner
+        })
+        .inner
+    }
+
     fn sidebar(&mut self, ctx: &egui::Context, frame: &eframe::Frame, enabled: bool) {
         egui::SidePanel::left("settings")
             .exact_width(235.0)
@@ -426,32 +521,11 @@ impl Stillframe {
                         }
                     });
 
+                    let selected = self.saved_sequence_list(ui);
                     let active =
                         self.workspace.sequences.iter().find(|item| {
                             Some(&item.id) == self.workspace.active_sequence_id.as_ref()
                         });
-                    let active_id = active.map(|item| item.id.clone());
-                    let active_name = active.map_or("Select a sequence", |item| item.name.as_str());
-                    let mut selected = None;
-                    ui.add_enabled_ui(!self.workspace.sequences.is_empty(), |ui| {
-                        egui::ComboBox::from_id_salt("saved-sequences")
-                            .selected_text(active_name)
-                            .width(ui.available_width() - 12.0)
-                            .truncate()
-                            .show_ui(ui, |ui| {
-                                for sequence in &self.workspace.sequences {
-                                    if ui
-                                        .selectable_label(
-                                            active_id.as_ref() == Some(&sequence.id),
-                                            &sequence.name,
-                                        )
-                                        .clicked()
-                                    {
-                                        selected = Some(sequence.id.clone());
-                                    }
-                                }
-                            });
-                    });
                     let (play, rename) = ui
                         .horizontal(|ui| {
                             let play = ui
@@ -470,13 +544,11 @@ impl Stillframe {
                         })
                         .inner;
                     let delete = ui
-                        .add_enabled(
-                            active_id.is_some(),
-                            egui::Button::new("Delete saved sequence"),
-                        )
+                        .add_enabled(active.is_some(), egui::Button::new("Delete saved sequence"))
                         .clicked();
                     if let Some(id) = selected {
                         self.select_sequence(&id);
+                        ctx.request_repaint();
                     } else if rename {
                         if let Some(sequence) = active.or(self.workspace.sequences.first()) {
                             self.dialog = Some(Dialog::Name {
