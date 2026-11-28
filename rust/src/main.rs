@@ -28,6 +28,7 @@ const SETTINGS_FILES: [&str; 3] = [
 const INK: Color32 = Color32::from_rgb(25, 45, 61);
 const MUTED: Color32 = Color32::from_rgb(88, 109, 115);
 const TEAL: Color32 = Color32::from_rgb(33, 124, 114);
+const SEQUENCE_ROW_HEIGHT: f32 = 32.0;
 const BORDER: Color32 = Color32::from_rgb(214, 225, 218);
 const PAPER: Color32 = Color32::from_rgb(249, 251, 247);
 
@@ -197,7 +198,7 @@ fn saved_sequence_row(
             active,
             (egui::Atom::custom(marker, [11.0, 11.0]), &sequence.name),
         )
-        .min_size(egui::vec2(ui.available_width(), 32.0))
+        .min_size(egui::vec2(ui.available_width(), SEQUENCE_ROW_HEIGHT))
         .truncate()
         .right_text(RichText::new(&count).small().color(MUTED));
         if active {
@@ -421,7 +422,7 @@ impl Stillframe {
         }
     }
 
-    fn saved_sequence_list(&mut self, ui: &mut egui::Ui) -> Option<String> {
+    fn saved_sequence_list(&mut self, ui: &mut egui::Ui, max_height: f32) -> Option<String> {
         let reveal_active = self.last_list_active != self.workspace.active_sequence_id;
         if reveal_active {
             self.last_list_active
@@ -436,7 +437,8 @@ impl Stillframe {
             ui.spacing_mut().scroll.floating = false;
             egui::ScrollArea::vertical()
                 .id_salt("saved-sequence-list")
-                .max_height(180.0)
+                .max_height(max_height)
+                .min_scrolled_height(SEQUENCE_ROW_HEIGHT)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -521,7 +523,16 @@ impl Stillframe {
                         }
                     });
 
-                    let selected = self.saved_sequence_list(ui);
+                    let spacing = ui.spacing();
+                    let action_height = spacing.interact_size.y.max(
+                        ui.text_style_height(&egui::TextStyle::Button)
+                            + 2.0 * spacing.button_padding.y,
+                    );
+                    // Reserve the Play/Rename row and the Delete row below the list.
+                    let actions_height = 2.0 * (action_height + spacing.item_spacing.y);
+                    let list_height =
+                        (ui.available_height() - actions_height).max(SEQUENCE_ROW_HEIGHT);
+                    let selected = self.saved_sequence_list(ui, list_height);
                     let active =
                         self.workspace.sequences.iter().find(|item| {
                             Some(&item.id) == self.workspace.active_sequence_id.as_ref()

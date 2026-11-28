@@ -1,6 +1,6 @@
 # Stillframe for Windows in Rust
 
-Open `../dist/Stillframe-Rust-1.6.4-x64-portable.exe` if you have the prebuilt release. The portable build is unsigned and runs directly on Windows x64.
+Open `../dist/Stillframe-Rust-1.6.5-x64-portable.exe` if you have the prebuilt release. The portable build is unsigned and runs directly on Windows x64.
 
 ## Build from source
 
@@ -21,7 +21,7 @@ Drag image files from Explorer or use **Add images**. While dragging over the ga
 
 Click **Remove** on an image card to remove it from the active sequence. The original file stays in its folder.
 
-Click a row in **Saved sequences** to switch sequences. Each row shows its image count, and a check mark identifies the active sequence. Scroll the list to see more sequences.
+Click a row in **Saved sequences** to switch sequences. Each row shows its image count, and a check mark identifies the active sequence. A taller window shows more rows. Scroll the list to see the rest.
 
 To rename a saved sequence, click **Rename** under **Saved sequences**, choose the sequence if needed, enter its new name, and click **Rename sequence**. The sequence keeps its images and playback settings.
 
