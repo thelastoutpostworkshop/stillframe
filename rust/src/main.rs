@@ -635,11 +635,13 @@ impl Stillframe {
                             .collect();
                         self.start_player(Player::preview(paths, index), frame, ctx);
                     }
-                    Some(GalleryAction::Remove(id)) => {
-                        let result = self.workspace.remove_image(&id);
-                        self.saved(result);
-                        self.refresh_gallery();
-                    }
+                    Some(GalleryAction::Remove(id)) => match self.workspace.remove_image(&id) {
+                        Ok(()) => {
+                            self.refresh_gallery();
+                            self.status = "Removed from sequence".into();
+                        }
+                        Err(error) => self.notice = Some(error),
+                    },
                     Some(GalleryAction::Move { id, before }) => {
                         let result = self.workspace.move_image(&id, before.as_deref());
                         self.saved(result);

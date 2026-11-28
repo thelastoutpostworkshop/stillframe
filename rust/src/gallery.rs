@@ -10,6 +10,7 @@ use crate::{BORDER, INK, MUTED, TEAL};
 
 const GAP: f32 = 12.0;
 const LABEL_HEIGHT: f32 = 37.0;
+const REMOVE_WIDTH: f32 = 68.0;
 const UV: Rect = Rect {
     min: Pos2::ZERO,
     max: pos2(1.0, 1.0),
@@ -103,7 +104,12 @@ impl Gallery {
                     if !rect.intersects(clip) {
                         continue;
                     }
-                    let card = ui.interact(rect, ui.id().with(&image.id), Sense::click_and_drag());
+                    let image_area = Rect::from_min_max(
+                        rect.min,
+                        pos2(rect.right(), rect.bottom() - LABEL_HEIGHT),
+                    );
+                    let card =
+                        ui.interact(image_area, ui.id().with(&image.id), Sense::click_and_drag());
                     card.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::WidgetType::Button,
@@ -137,14 +143,28 @@ impl Gallery {
                         });
                     }
                     let remove = Rect::from_min_size(
-                        pos2(rect.right() - 36.0, rect.bottom() - 32.0),
-                        vec2(30.0, 27.0),
+                        pos2(rect.right() - REMOVE_WIDTH - 6.0, rect.bottom() - 32.0),
+                        vec2(REMOVE_WIDTH, 27.0),
                     );
-                    if ui
-                        .place(remove, egui::Button::new("×").frame(false))
-                        .on_hover_text(format!("Remove {} from the lineup", image.name))
-                        .clicked()
-                    {
+                    let remove = ui
+                        .new_child(
+                            egui::UiBuilder::new()
+                                .id(ui.id().with(("remove", &image.id)))
+                                .max_rect(remove)
+                                .layout(egui::Layout::centered_and_justified(
+                                    egui::Direction::TopDown,
+                                )),
+                        )
+                        .add(egui::Button::new("Remove"));
+                    let description = format!("Remove {} from this sequence", image.name);
+                    remove.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            remove.enabled(),
+                            &description,
+                        )
+                    });
+                    if remove.on_hover_text(description).clicked() {
                         action = Some(GalleryAction::Remove(image.id.clone()));
                     }
                 }
@@ -290,7 +310,7 @@ fn draw_card(
     }
     let label = Rect::from_min_max(
         pos2(rect.left() + 10.0, preview.bottom()),
-        pos2(rect.right() - 40.0, rect.bottom()),
+        pos2(rect.right() - REMOVE_WIDTH - 14.0, rect.bottom()),
     );
     painter
         .with_clip_rect(label.intersect(ui.clip_rect()))

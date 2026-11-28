@@ -1,6 +1,6 @@
 # Stillframe for Windows in Rust
 
-Open `../dist/Stillframe-Rust-1.6.1-x64-portable.exe` if you have the prebuilt release. The portable build is unsigned and runs directly on Windows x64.
+Open `../dist/Stillframe-Rust-1.6.2-x64-portable.exe` if you have the prebuilt release. The portable build is unsigned and runs directly on Windows x64.
 
 ## Build from source
 
@@ -18,6 +18,8 @@ The release executable is `target/release/stillframe.exe`. You can run it from a
 ## Use the organizer
 
 Drag image files from Explorer or use **Add images**. While dragging over the gallery, the insertion marker shows where the files or reordered card will go. Set the time per image and repeat preference, then select **Launch slideshow**. Double-click a card to preview the sequence manually. Use the arrow keys to navigate, **Space** to pause or resume a timed slideshow, and **Esc** to return to the organizer.
+
+Click **Remove** on an image card to remove it from the active sequence. The original file stays in its folder.
 
 The gallery works with JPEG, PNG, BMP, GIF, WebP, and AVIF. Fullscreen playback animates GIF, WebP, and APNG. AVIF is displayed as a still image. Gallery thumbnails show a still frame generated in memory from the original file.
 
