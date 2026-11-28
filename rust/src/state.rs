@@ -1,0 +1,977 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+use uuid::{Uuid, Version};
+
+const SESSION_FILE: &str = "slideshow-session.json";
+const CATALOG_FILE: &str = "saved-sequences.json";
+const WINDOW_FILE: &str = "window-state.json";
+const CORRUPT_CATALOG: &str =
+    "Your saved sequences file is damaged or unsupported. Its contents were preserved.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub duration_seconds: f64,
+    #[serde(rename = "loop")]
+    pub repeat: bool,
+    pub thumbnail_size: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            duration_seconds: 5.0,
+            repeat: true,
+            thumbnail_size: 220,
+        }
+    }
+}
+
+impl Settings {
+    fn restore(value: &Value) -> Self {
+        let default = Self::default();
+        Self {
+            duration_seconds: value["durationSeconds"]
+                .as_f64()
+                .filter(|value| (1.0..=3600.0).contains(value))
+                .unwrap_or(default.duration_seconds),
+            repeat: value["loop"].as_bool().unwrap_or(default.repeat),
+            // JSON.parse treats 220 and 220.0 as the same integer.
+            thumbnail_size: value["thumbnailSize"]
+                .as_f64()
+                .filter(|value| (160.0..=360.0).contains(value) && value.fract() == 0.0)
+                .map(|value| value as u32)
+                .unwrap_or(default.thumbnail_size),
+        }
+    }
+
+    fn validate(self) -> Result<(), String> {
+        if !(1.0..=3600.0).contains(&self.duration_seconds) {
+            return Err("Choose a duration between 1 and 3,600 seconds.".into());
+        }
+        if !(160..=360).contains(&self.thumbnail_size) {
+            return Err("Choose a thumbnail size between 160 and 360 pixels.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sequence {
+    pub id: String,
+    pub name: String,
+    pub file_paths: Vec<PathBuf>,
+    #[serde(flatten)]
+    pub settings: Settings,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogFile {
+    version: u32,
+    sequences: Vec<Sequence>,
+}
+
+struct Catalog {
+    original: Option<Vec<u8>>,
+    sequences: Vec<Sequence>,
+}
+
+#[derive(Default)]
+pub struct ImportReport {
+    pub added: usize,
+    pub skipped: usize,
+}
+
+#[derive(Clone)]
+pub struct Workspace {
+    dir: PathBuf,
+    pub images: Vec<Image>,
+    pub ordered_ids: Vec<String>,
+    pub settings: Settings,
+    pub sequences: Vec<Sequence>,
+    pub active_sequence_id: Option<String>,
+    pub warning: Option<String>,
+    positions: HashMap<String, usize>,
+    unavailable_session: Option<Value>,
+}
+
+impl Workspace {
+    pub fn empty(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            images: Vec::new(),
+            ordered_ids: Vec::new(),
+            settings: Settings::default(),
+            sequences: Vec::new(),
+            active_sequence_id: None,
+            warning: None,
+            positions: HashMap::new(),
+            unavailable_session: None,
+        }
+    }
+
+    pub fn load(dir: PathBuf) -> Result<Self, String> {
+        let mut workspace = Self::empty(dir);
+        let saved = read_file(&workspace.dir.join(SESSION_FILE))
+            .map_err(|error| format!("Could not read slideshow settings: {error}"))?
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or(Value::Null);
+        workspace.settings = Settings::restore(&saved);
+        let version = saved["version"].as_f64();
+        let ordered = saved["orderedIds"].as_array();
+        let mut migrated = false;
+
+        if version == Some(2.0) {
+            if let Some(paths) = saved["filePaths"].as_array() {
+                let mut aliases = HashMap::new();
+                let images = paths.iter().filter_map(Value::as_str).filter_map(|path| {
+                    let original = Path::new(path);
+                    let image = resolve_image(original)?;
+                    aliases.insert(image_id(original), image.id.clone());
+                    Some(image)
+                });
+                workspace.replace_images(images);
+                let inventory = workspace
+                    .images
+                    .iter()
+                    .map(|image| json!(image.id))
+                    .collect();
+                workspace.ordered_ids =
+                    reconcile(&workspace.images, ordered, Some(&inventory), &aliases);
+                if !paths.is_empty() && workspace.images.is_empty() {
+                    workspace.unavailable_session = Some(saved.clone());
+                }
+            }
+            workspace.active_sequence_id = saved["activeSequenceId"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .map(str::to_owned);
+        } else if (version == Some(1.0) || saved.get("version").is_none())
+            && let Some(folder) = saved["folderPath"].as_str()
+        {
+            match scan_legacy_folder(Path::new(folder)) {
+                Ok(images) => {
+                    workspace.replace_images(images);
+                    workspace.ordered_ids = reconcile(
+                        &workspace.images,
+                        ordered,
+                        saved["imageIds"].as_array(),
+                        &HashMap::new(),
+                    );
+                    migrated = true;
+                }
+                Err(_) => workspace.unavailable_session = Some(saved.clone()),
+            }
+        }
+
+        match workspace.read_catalog() {
+            Ok(catalog) => {
+                if let Some(id) = &workspace.active_sequence_id
+                    && !catalog.sequences.iter().any(|sequence| sequence.id == *id)
+                {
+                    workspace.active_sequence_id = None;
+                }
+                workspace.sequences = catalog.sequences;
+            }
+            Err(error) => workspace.warning = Some(error),
+        }
+        if migrated && let Err(error) = workspace.save_session() {
+            workspace.warning = Some(error);
+        }
+        Ok(workspace)
+    }
+
+    pub fn ordered_images(&self) -> impl Iterator<Item = &Image> {
+        self.ordered_ids
+            .iter()
+            .filter_map(|id| self.image_by_id(id))
+    }
+
+    pub fn image_by_id(&self, id: &str) -> Option<&Image> {
+        self.positions
+            .get(id)
+            .and_then(|&index| self.images.get(index))
+    }
+
+    pub fn import(
+        &mut self,
+        paths: &[PathBuf],
+        before_id: Option<&str>,
+    ) -> Result<ImportReport, String> {
+        let mut next = self.clone();
+        let mut report = ImportReport::default();
+        let mut selected: HashSet<String> = next.ordered_ids.iter().cloned().collect();
+        let mut added_ids = Vec::new();
+        for path in paths {
+            let Some(image) = resolve_image(path) else {
+                report.skipped += 1;
+                continue;
+            };
+            if selected.insert(image.id.clone()) {
+                added_ids.push(image.id.clone());
+                report.added += 1;
+            } else {
+                report.skipped += 1;
+            }
+            next.insert_image(image);
+        }
+        let index = insertion_index(&next.ordered_ids, before_id);
+        next.ordered_ids.splice(index..index, added_ids);
+        self.save_change(next)?;
+        Ok(report)
+    }
+
+    pub fn move_image(&mut self, id: &str, before_id: Option<&str>) -> Result<(), String> {
+        let Some(start) = self.ordered_ids.iter().position(|selected| selected == id) else {
+            return Err("Choose an image in the current sequence.".into());
+        };
+        let anchor = insertion_index(&self.ordered_ids, before_id);
+        let destination = if start < anchor { anchor - 1 } else { anchor };
+        if start == destination {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        let id = next.ordered_ids.remove(start);
+        next.ordered_ids.insert(destination, id);
+        self.save_change(next)
+    }
+
+    pub fn remove_image(&mut self, id: &str) -> Result<(), String> {
+        if !self.ordered_ids.iter().any(|selected| selected == id) {
+            return Err("Choose an image in the current sequence.".into());
+        }
+        let mut next = self.clone();
+        next.ordered_ids.retain(|selected| selected != id);
+        self.save_change(next)
+    }
+
+    pub fn reset_order(&mut self) -> Result<(), String> {
+        let mut images: Vec<_> = self.images.iter().collect();
+        images.sort_by(|left, right| compare_names(left, right));
+        let mut next = self.clone();
+        next.ordered_ids = images.into_iter().map(|image| image.id.clone()).collect();
+        self.save_change(next)
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) -> Result<(), String> {
+        settings.validate()?;
+        if self.settings == settings {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        next.settings = settings;
+        self.save_change(next)
+    }
+
+    pub fn create_sequence(&mut self, name: &str) -> Result<(), String> {
+        let mut next = self.clone();
+        next.replace_images(std::iter::empty());
+        next.ordered_ids.clear();
+        self.save_new_sequence(name, next)
+    }
+
+    pub fn save_as(&mut self, name: &str) -> Result<(), String> {
+        self.save_new_sequence(name, self.clone())
+    }
+
+    fn save_new_sequence(&mut self, name: &str, mut next: Self) -> Result<(), String> {
+        let name = normalize_name(name)?;
+        let catalog = self.read_catalog()?;
+        let normalized = name.to_lowercase();
+        if catalog
+            .sequences
+            .iter()
+            .any(|item| item.name.to_lowercase() == normalized)
+        {
+            return Err("A sequence with that name already exists. Choose another name.".into());
+        }
+        let id = Uuid::new_v4().to_string();
+        let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let sequence = Sequence {
+            id: id.clone(),
+            name: name.to_owned(),
+            file_paths: next.selected_paths(),
+            settings: next.settings,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        next.sequences = catalog.sequences.clone();
+        next.sequences.push(sequence);
+        next.active_sequence_id = Some(id);
+        next.unavailable_session = None;
+        self.commit(next, Some(&catalog), true)
+    }
+
+    pub fn select_sequence(&mut self, id: &str) -> Result<usize, String> {
+        self.activate_sequence(id, false)
+    }
+
+    fn activate_sequence(&mut self, id: &str, for_playback: bool) -> Result<usize, String> {
+        let catalog = self.read_catalog()?;
+        let sequence = catalog
+            .sequences
+            .iter()
+            .find(|sequence| sequence.id == id)
+            .ok_or_else(|| "That saved sequence no longer exists.".to_owned())?;
+        let mut next = self.clone();
+        next.replace_images(
+            sequence
+                .file_paths
+                .iter()
+                .filter_map(|path| resolve_image(path)),
+        );
+        let missing = sequence.file_paths.len() - next.images.len();
+        if !sequence.file_paths.is_empty() && next.images.is_empty() {
+            return Err("None of the images in this saved sequence are currently available. Reconnect the originals and try again.".into());
+        }
+        if for_playback && next.images.is_empty() {
+            return Err("Add at least one image before launching the slideshow.".into());
+        }
+        next.ordered_ids = next.images.iter().map(|image| image.id.clone()).collect();
+        next.settings = sequence.settings;
+        next.active_sequence_id = Some(id.to_owned());
+        next.sequences = catalog.sequences;
+        next.unavailable_session = None;
+        self.commit(next, None, true)?;
+        Ok(missing)
+    }
+
+    pub fn play_sequence(&mut self, id: &str) -> Result<(Vec<PathBuf>, Settings, usize), String> {
+        let missing = self.activate_sequence(id, true)?;
+        Ok((self.selected_paths(), self.settings, missing))
+    }
+
+    pub fn delete_sequence(&mut self, id: &str) -> Result<(), String> {
+        let catalog = self.read_catalog()?;
+        if !catalog.sequences.iter().any(|sequence| sequence.id == id) {
+            return Err("That saved sequence no longer exists.".into());
+        }
+        let mut next = self.clone();
+        next.sequences = catalog
+            .sequences
+            .iter()
+            .filter(|item| item.id != id)
+            .cloned()
+            .collect();
+        let active = next.active_sequence_id.as_deref() == Some(id);
+        if active {
+            next.active_sequence_id = None;
+        }
+        self.commit(next, Some(&catalog), active)
+    }
+
+    fn replace_images(&mut self, images: impl IntoIterator<Item = Image>) {
+        self.images.clear();
+        self.positions.clear();
+        for image in images {
+            self.insert_image(image);
+        }
+    }
+
+    fn insert_image(&mut self, image: Image) {
+        if let Some(&index) = self.positions.get(&image.id) {
+            self.images[index] = image;
+        } else {
+            self.positions.insert(image.id.clone(), self.images.len());
+            self.images.push(image);
+        }
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.ordered_images()
+            .map(|image| image.path.clone())
+            .collect()
+    }
+
+    fn save_change(&mut self, mut next: Self) -> Result<(), String> {
+        if !next.images.is_empty() {
+            next.unavailable_session = None;
+        }
+        let Some(active_id) = self.active_sequence_id.as_deref() else {
+            return self.commit(next, None, true);
+        };
+        let catalog = self.read_catalog()?;
+        let selected = next.selected_paths();
+        next.sequences = catalog.sequences.clone();
+        if let Some(sequence) = next
+            .sequences
+            .iter_mut()
+            .find(|sequence| sequence.id == active_id)
+        {
+            let retained = retain_missing_paths(&sequence.file_paths, selected, &self.positions);
+            if sequence.file_paths != retained || sequence.settings != next.settings {
+                sequence.file_paths = retained;
+                sequence.settings = next.settings;
+                let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                if now > sequence.updated_at {
+                    sequence.updated_at = now;
+                }
+            }
+        } else {
+            next.active_sequence_id = None;
+        }
+        self.commit(next, Some(&catalog), true)
+    }
+
+    fn commit(
+        &mut self,
+        next: Self,
+        catalog: Option<&Catalog>,
+        save_session: bool,
+    ) -> Result<(), String> {
+        let catalog_path = self.dir.join(CATALOG_FILE);
+        let changed_catalog = catalog.filter(|catalog| catalog.sequences != next.sequences);
+        if changed_catalog.is_some() {
+            let contents = CatalogFile {
+                version: 1,
+                sequences: next.sequences.clone(),
+            };
+            write_json(&catalog_path, &contents)
+                .map_err(|error| format!("Could not save your sequences: {error}"))?;
+        }
+        if save_session && let Err(error) = next.save_session() {
+            if let Some(catalog) = changed_catalog {
+                let rollback = match &catalog.original {
+                    Some(bytes) => write_bytes(&catalog_path, bytes),
+                    None => fs::remove_file(catalog_path),
+                };
+                if let Err(rollback_error) = rollback {
+                    return Err(format!(
+                        "{error} The saved sequences could not be restored: {rollback_error}"
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        *self = next;
+        Ok(())
+    }
+
+    fn save_session(&self) -> Result<(), String> {
+        let mut value = if let Some(saved) = &self.unavailable_session {
+            saved.clone()
+        } else {
+            json!({
+                "version": 2,
+                "filePaths": self.images.iter().map(|image| &image.path).collect::<Vec<_>>(),
+                "orderedIds": self.ordered_ids,
+            })
+        };
+        value["durationSeconds"] = json!(self.settings.duration_seconds);
+        value["loop"] = json!(self.settings.repeat);
+        value["thumbnailSize"] = json!(self.settings.thumbnail_size);
+        if value["version"].as_f64() == Some(2.0) {
+            value["activeSequenceId"] = json!(self.active_sequence_id);
+        } else {
+            value["version"] = json!(1);
+        }
+        write_json(&self.dir.join(SESSION_FILE), &value)
+            .map_err(|error| format!("Could not save your slideshow settings: {error}"))
+    }
+
+    fn read_catalog(&self) -> Result<Catalog, String> {
+        let original = read_file(&self.dir.join(CATALOG_FILE))
+            .map_err(|error| format!("Could not read your saved sequences: {error}"))?;
+        let sequences = match &original {
+            Some(bytes) => decode_catalog(bytes).ok_or_else(|| CORRUPT_CATALOG.to_owned())?,
+            None => Vec::new(),
+        };
+        Ok(Catalog {
+            original,
+            sequences,
+        })
+    }
+}
+
+fn decode_catalog(bytes: &[u8]) -> Option<Vec<Sequence>> {
+    let mut value: Value = serde_json::from_slice(bytes).ok()?;
+    // Match the original JSON format's eight required fields and validate values before editing.
+    for record in value.get_mut("sequences")?.as_array_mut()? {
+        if record.as_object()?.len() != 8 {
+            return None;
+        }
+        if let Some(size) = record["thumbnailSize"].as_f64()
+            && (160.0..=360.0).contains(&size)
+            && size.fract() == 0.0
+        {
+            record["thumbnailSize"] = json!(size as u32);
+        }
+    }
+    if value["version"].as_f64()? != 1.0 {
+        return None;
+    }
+    value["version"] = json!(1);
+    let store: CatalogFile = serde_json::from_value(value).ok()?;
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    for sequence in &store.sequences {
+        let mut image_ids = HashSet::new();
+        if !valid_id(&sequence.id)
+            || normalize_name(&sequence.name).ok()? != sequence.name
+            || !ids.insert(&sequence.id)
+            || !names.insert(sequence.name.to_lowercase())
+            || !valid_timestamp(&sequence.created_at)
+            || !valid_timestamp(&sequence.updated_at)
+            || sequence.created_at > sequence.updated_at
+            || sequence.settings.validate().is_err()
+            || sequence.file_paths.iter().any(|path| {
+                !path.is_absolute()
+                    || path.to_string_lossy().contains('\0')
+                    || !supported_image(path)
+                    || !image_ids.insert(image_id(path))
+            })
+        {
+            return None;
+        }
+    }
+    Some(store.sequences)
+}
+
+fn normalize_name(name: &str) -> Result<&str, String> {
+    if name.chars().any(char::is_control) {
+        return Err("Choose a sequence name without control characters.".into());
+    }
+    let name =
+        name.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    if !(1..=80).contains(&name.encode_utf16().count()) {
+        return Err("Choose a sequence name between 1 and 80 characters.".into());
+    }
+    Ok(name)
+}
+
+fn valid_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| {
+        uuid.get_version() == Some(Version::Random)
+            && matches!(id.as_bytes().get(19), Some(b'8' | b'9' | b'a' | b'b'))
+            && uuid.to_string() == id
+    })
+}
+
+fn valid_timestamp(value: &str) -> bool {
+    DateTime::parse_from_rfc3339(value).is_ok_and(|time| {
+        time.with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true)
+            == value
+    })
+}
+
+fn insertion_index(ids: &[String], before_id: Option<&str>) -> usize {
+    before_id
+        .and_then(|anchor| ids.iter().position(|id| id == anchor))
+        .unwrap_or(ids.len())
+}
+
+fn retain_missing_paths(
+    saved: &[PathBuf],
+    selected: Vec<PathBuf>,
+    known: &HashMap<String, usize>,
+) -> Vec<PathBuf> {
+    let selected_ids: HashSet<_> = selected.iter().map(|path| image_id(path)).collect();
+    let mut before = HashMap::new();
+    let mut pending = Vec::new();
+    for path in saved {
+        let id = image_id(path);
+        if selected_ids.contains(&id) {
+            if !pending.is_empty() {
+                before.insert(id, std::mem::take(&mut pending));
+            }
+        } else if !known.contains_key(&id) {
+            pending.push(path.clone());
+        }
+    }
+    let mut merged = Vec::new();
+    for path in selected {
+        if let Some(missing) = before.remove(&image_id(&path)) {
+            merged.extend(missing);
+        }
+        merged.push(path);
+    }
+    merged.extend(pending);
+    merged
+}
+
+fn reconcile(
+    images: &[Image],
+    ordered: Option<&Vec<Value>>,
+    previous: Option<&Vec<Value>>,
+    aliases: &HashMap<String, String>,
+) -> Vec<String> {
+    let available: HashSet<_> = images.iter().map(|image| image.id.as_str()).collect();
+    let resolve_id = |id: &str| aliases.get(id).map(String::as_str).unwrap_or(id).to_owned();
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    if let Some(ordered) = ordered {
+        for id in ordered.iter().filter_map(Value::as_str).map(resolve_id) {
+            if available.contains(id.as_str()) && seen.insert(id.clone()) {
+                result.push(id);
+            }
+        }
+    }
+    let previous: HashSet<_> = if ordered.is_some() && previous.is_some() {
+        previous
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(resolve_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    for image in images {
+        if !previous.contains(&image.id) && seen.insert(image.id.clone()) {
+            result.push(image.id.clone());
+        }
+    }
+    result
+}
+
+fn supported_image(path: &Path) -> bool {
+    let extension = path.extension().and_then(|value| value.to_str());
+    extension.is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif"
+        )
+    })
+}
+
+fn compatible_path(path: &Path) -> PathBuf {
+    if cfg!(windows)
+        && let Some(text) = path.to_str()
+    {
+        // Windows canonicalize returns verbatim paths. Electron saves ordinary drive and UNC paths.
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+            {
+                return PathBuf::from(format!(r"\\{}", &rest[4..]));
+            }
+            if rest.as_bytes().get(1..3) == Some(b":\\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_owned()
+}
+
+fn image_id(path: &Path) -> String {
+    let path = compatible_path(path);
+    let text = path.to_string_lossy();
+    let stable = if cfg!(windows) {
+        text.replace('/', "\\").to_lowercase()
+    } else {
+        text.into_owned()
+    };
+    format!("{:x}", Sha256::digest(stable.as_bytes()))
+}
+
+fn resolve_image(path: &Path) -> Option<Image> {
+    if !path.is_absolute() || !supported_image(path) {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    if !supported_image(&canonical) || !canonical.is_file() {
+        return None;
+    }
+    file_record(compatible_path(&canonical))
+}
+
+fn file_record(path: PathBuf) -> Option<Image> {
+    path.to_str()?;
+    let name = path.file_name()?.to_str()?.to_owned();
+    Some(Image {
+        id: image_id(&path),
+        name,
+        path,
+    })
+}
+
+fn scan_legacy_folder(path: &Path) -> io::Result<Vec<Image>> {
+    let directory = fs::canonicalize(path)?;
+    let mut images = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && supported_image(&path)
+            && let Some(image) = file_record(compatible_path(&path))
+        {
+            images.push(image);
+        }
+    }
+    images.sort_by(compare_names);
+    Ok(images)
+}
+
+fn compare_names(left: &Image, right: &Image) -> std::cmp::Ordering {
+    natord::compare_ignore_case(&left.name, &right.name).then_with(|| left.name.cmp(&right.name))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 860,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowState {
+    pub const MIN_WIDTH: u32 = 900;
+    pub const MIN_HEIGHT: u32 = 640;
+
+    pub fn load(dir: &Path) -> Self {
+        read_file(&dir.join(WINDOW_FILE))
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|state| state.width >= Self::MIN_WIDTH && state.height >= Self::MIN_HEIGHT)
+            .unwrap_or_default()
+    }
+
+    pub fn fit(self, width: u32, height: u32) -> Self {
+        let mut state = self;
+        if width > 0 {
+            state.width = state.width.min(width.max(Self::MIN_WIDTH));
+        }
+        if height > 0 {
+            state.height = state.height.min(height.max(Self::MIN_HEIGHT));
+        }
+        state
+    }
+
+    pub fn save(self, dir: &Path) -> Result<(), String> {
+        let state = if self.width < Self::MIN_WIDTH || self.height < Self::MIN_HEIGHT {
+            Self::default()
+        } else {
+            self
+        };
+        write_json(&dir.join(WINDOW_FILE), &state)
+            .map_err(|error| format!("Could not save the window size: {error}"))
+    }
+}
+
+fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write_bytes(path, &serde_json::to_vec_pretty(value)?)
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let directory = path.parent().expect("settings files have a parent");
+    fs::create_dir_all(directory)?;
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn original(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, b"original contents").unwrap();
+        compatible_path(&fs::canonicalize(path).unwrap())
+    }
+
+    fn selected_names(workspace: &Workspace) -> Vec<&str> {
+        workspace
+            .ordered_images()
+            .map(|image| image.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn legacy_migration_preserves_selection_and_stops_discovering_new_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let excluded = original(folder.path(), "photo2.png");
+        let selected = original(folder.path(), "photo10.png");
+        original(folder.path(), "photo3.png");
+        let session = settings.path().join(SESSION_FILE);
+        write_json(
+            &session,
+            &json!({
+                "version": 1,
+                "folderPath": folder.path(),
+                "imageIds": [image_id(&excluded), image_id(&selected)],
+                "orderedIds": [image_id(&selected)],
+                "durationSeconds": 9.25,
+                "loop": false,
+            }),
+        )
+        .unwrap();
+
+        let mut workspace = Workspace::load(settings.path().to_owned()).unwrap();
+        assert_eq!(selected_names(&workspace), ["photo10.png", "photo3.png"]);
+        assert_eq!(workspace.settings.duration_seconds, 9.25);
+        assert!(!workspace.settings.repeat);
+        assert_eq!(workspace.settings.thumbnail_size, 220);
+        let saved: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert!(saved.get("folderPath").is_none());
+
+        original(folder.path(), "photo4.png");
+        workspace = Workspace::load(settings.path().to_owned()).unwrap();
+        assert_eq!(selected_names(&workspace), ["photo10.png", "photo3.png"]);
+        workspace.reset_order().unwrap();
+        assert_eq!(
+            selected_names(&workspace),
+            ["photo2.png", "photo3.png", "photo10.png"]
+        );
+        assert_eq!(fs::read(excluded).unwrap(), b"original contents");
+    }
+
+    #[test]
+    fn imports_preserve_drop_order_and_reinstate_only_excluded_duplicates() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let a = original(folder.path(), "a.PNG");
+        let b = original(folder.path(), "b.png");
+        let c = original(folder.path(), "c.png");
+        let mut workspace = Workspace::load(settings.path().to_owned()).unwrap();
+        workspace.import(&[a.clone(), b.clone()], None).unwrap();
+        workspace.remove_image(&image_id(&a)).unwrap();
+        let report = workspace
+            .import(
+                &[c.clone(), a.clone(), b.clone(), a.clone()],
+                Some(&image_id(&b)),
+            )
+            .unwrap();
+        assert_eq!((report.added, report.skipped), (2, 2));
+        assert_eq!(selected_names(&workspace), ["c.png", "a.PNG", "b.png"]);
+        workspace.move_image(&image_id(&c), None).unwrap();
+        let workspace = Workspace::load(settings.path().to_owned()).unwrap();
+        assert_eq!(selected_names(&workspace), ["a.PNG", "b.png", "c.png"]);
+    }
+
+    #[test]
+    fn active_sequences_autosave_missing_references_and_intentional_removals() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let a = original(folder.path(), "a.png");
+        let b = original(folder.path(), "b.png");
+        let c = original(folder.path(), "c.png");
+        let mut workspace = Workspace::load(settings.path().to_owned()).unwrap();
+        workspace
+            .import(&[a.clone(), b.clone(), c.clone()], None)
+            .unwrap();
+        workspace.save_as("First").unwrap();
+        let first = workspace.active_sequence_id.clone().unwrap();
+        workspace.create_sequence("Empty").unwrap();
+        let empty = workspace.active_sequence_id.clone().unwrap();
+
+        fs::remove_file(&b).unwrap();
+        assert!(workspace.play_sequence(&empty).is_err());
+        assert_eq!(workspace.select_sequence(&first).unwrap(), 1);
+        workspace
+            .move_image(&image_id(&c), Some(&image_id(&a)))
+            .unwrap();
+        workspace.remove_image(&image_id(&a)).unwrap();
+        let loaded = Workspace::load(settings.path().to_owned()).unwrap();
+        assert_eq!(loaded.active_sequence_id.as_deref(), Some(first.as_str()));
+        assert_eq!(loaded.sequences[0].file_paths, [b.clone(), c.clone()]);
+        assert_eq!(selected_names(&loaded), ["c.png"]);
+
+        original(folder.path(), "b.png");
+        let (paths, _, missing) = workspace.play_sequence(&first).unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!(paths, [b.clone(), c.clone()]);
+        workspace.remove_image(&image_id(&b)).unwrap();
+        workspace.remove_image(&image_id(&c)).unwrap();
+        assert!(workspace.sequences[0].file_paths.is_empty());
+        workspace.delete_sequence(&first).unwrap();
+        assert_eq!(workspace.active_sequence_id, None);
+        assert_eq!(workspace.sequences.len(), 1);
+        assert_eq!(fs::read(b).unwrap(), b"original contents");
+    }
+
+    #[test]
+    fn failed_session_commit_rolls_back_sequence_catalog_and_live_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+        workspace.create_sequence("First").unwrap();
+        let catalog_path = folder.path().join(CATALOG_FILE);
+        let catalog_before = fs::read(&catalog_path).unwrap();
+        let session_path = folder.path().join(SESSION_FILE);
+        fs::remove_file(&session_path).unwrap();
+        fs::create_dir(&session_path).unwrap();
+
+        let updated = Settings {
+            duration_seconds: 10.0,
+            ..workspace.settings
+        };
+        assert!(workspace.set_settings(updated).is_err());
+        assert!(workspace.create_sequence("Second").is_err());
+        assert_eq!(workspace.settings.duration_seconds, 5.0);
+        assert_eq!(workspace.sequences.len(), 1);
+        assert_eq!(fs::read(catalog_path).unwrap(), catalog_before);
+    }
+
+    #[test]
+    fn corrupt_catalog_is_preserved_and_can_be_reported_with_usable_images() {
+        let folder = tempfile::tempdir().unwrap();
+        let a = original(folder.path(), "a.png");
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+        workspace.import(&[a], None).unwrap();
+        let catalog_path = folder.path().join(CATALOG_FILE);
+        fs::write(&catalog_path, b"[]").unwrap();
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+
+        assert_eq!(selected_names(&workspace), ["a.png"]);
+        assert_eq!(workspace.warning.as_deref(), Some(CORRUPT_CATALOG));
+        assert!(workspace.save_as("Keep").is_err());
+        assert_eq!(fs::read(catalog_path).unwrap(), b"[]");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ids_match_electron_case_and_verbatim_path_handling() {
+        let ordinary = Path::new(r"D:\Photos\Étude.PNG");
+        let verbatim = Path::new(r"\\?\D:\PHOTOS\ÉTUDE.png");
+        let expected = format!("{:x}", Sha256::digest(r"d:\photos\étude.png".as_bytes()));
+        assert_eq!(image_id(ordinary), expected);
+        assert_eq!(image_id(verbatim), expected);
+        assert_eq!(
+            image_id(Path::new(r"\\?\UNC\SERVER\Share\Photo.png")),
+            image_id(Path::new(r"\\Server\Share\photo.png"))
+        );
+    }
+}

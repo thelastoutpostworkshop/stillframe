@@ -2,6 +2,8 @@
 
 A Windows Electron app for arranging images and playing them fullscreen.
 
+[Native Rust version and build instructions](rust/README.md).
+
 ## Run the app
 
 Run `dist/Stillframe-1.6.1-x64-portable.exe` to open the app without installation.

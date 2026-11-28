@@ -1,0 +1,28 @@
+# Stillframe for Windows in Rust
+
+Open `../dist/Stillframe-Rust-1.6.1-x64-portable.exe` if you have the prebuilt release. The portable build is unsigned and runs directly on Windows x64.
+
+## Build from source
+
+Use Rust 1.98 or later, the Windows C++ Build Tools with a Windows SDK for the default MSVC toolchain, and [NASM](https://www.nasm.us/) on `PATH`. NASM assembles the AVIF decoder’s SIMD routines at build time.
+
+From the `rust` directory, run the tests and build the portable executable.
+
+```powershell
+cargo test --locked
+cargo build --locked --release
+```
+
+The release executable is `target/release/stillframe.exe`. You can run it from any folder. It uses the Windows desktop APIs and has no Node.js, Electron, or WebView runtime requirement.
+
+## Use the organizer
+
+Drag image files from Explorer or use **Add images**. While dragging over the gallery, the insertion marker shows where the files or reordered card will go. Set the time per image and repeat preference, then select **Launch slideshow**. Double-click a card to preview the sequence manually. Use the arrow keys to navigate, **Space** to pause or resume a timed slideshow, and **Esc** to return to the organizer.
+
+The gallery works with JPEG, PNG, BMP, GIF, WebP, and AVIF. Fullscreen playback animates GIF, WebP, and APNG. AVIF is displayed as a still image. Gallery thumbnails show a still frame generated in memory from the original file.
+
+## Existing sequences and settings
+
+On the first launch, the Rust app copies the Electron workspace, saved sequences, and window settings from `%APPDATA%\stillframe` when the files exist. It stores its changes in `%APPDATA%\Stillframe Rust`. Each version can use its own copy during the migration. Both apps reference the original images in their current locations.
+
+Set `STILLFRAME_RUST_USER_DATA` to a different directory to run with isolated settings for development or testing.
