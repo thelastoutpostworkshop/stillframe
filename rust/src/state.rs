@@ -83,6 +83,15 @@ pub struct Sequence {
     updated_at: String,
 }
 
+impl Sequence {
+    fn mark_updated(&mut self) {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        if now > self.updated_at {
+            self.updated_at = now;
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogFile {
@@ -93,6 +102,18 @@ struct CatalogFile {
 struct Catalog {
     original: Option<Vec<u8>>,
     sequences: Vec<Sequence>,
+}
+
+impl Catalog {
+    fn ensure_name_available(&self, name: &str, except_id: Option<&str>) -> Result<(), String> {
+        let normalized = name.to_lowercase();
+        if self.sequences.iter().any(|sequence| {
+            Some(sequence.id.as_str()) != except_id && sequence.name.to_lowercase() == normalized
+        }) {
+            return Err("A sequence with that name already exists. Choose another name.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -296,14 +317,7 @@ impl Workspace {
     fn save_new_sequence(&mut self, name: &str, mut next: Self) -> Result<(), String> {
         let name = normalize_name(name)?;
         let catalog = self.read_catalog()?;
-        let normalized = name.to_lowercase();
-        if catalog
-            .sequences
-            .iter()
-            .any(|item| item.name.to_lowercase() == normalized)
-        {
-            return Err("A sequence with that name already exists. Choose another name.".into());
-        }
+        catalog.ensure_name_available(name, None)?;
         let id = Uuid::new_v4().to_string();
         let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let sequence = Sequence {
@@ -319,6 +333,26 @@ impl Workspace {
         next.active_sequence_id = Some(id);
         next.unavailable_session = None;
         self.commit(next, Some(&catalog), true)
+    }
+
+    pub fn rename_sequence(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let name = normalize_name(name)?;
+        let catalog = self.read_catalog()?;
+        let index = catalog
+            .sequences
+            .iter()
+            .position(|item| item.id == id)
+            .ok_or_else(|| "That saved sequence no longer exists.".to_owned())?;
+        catalog.ensure_name_available(name, Some(id))?;
+
+        let mut next = self.clone();
+        next.sequences = catalog.sequences.clone();
+        let sequence = &mut next.sequences[index];
+        if sequence.name != name {
+            sequence.name = name.to_owned();
+            sequence.mark_updated();
+        }
+        self.commit(next, Some(&catalog), false)
     }
 
     pub fn select_sequence(&mut self, id: &str) -> Result<usize, String> {
@@ -421,10 +455,7 @@ impl Workspace {
             if sequence.file_paths != retained || sequence.settings != next.settings {
                 sequence.file_paths = retained;
                 sequence.settings = next.settings;
-                let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-                if now > sequence.updated_at {
-                    sequence.updated_at = now;
-                }
+                sequence.mark_updated();
             }
         } else {
             next.active_sequence_id = None;
@@ -921,6 +952,64 @@ mod tests {
         assert_eq!(workspace.active_sequence_id, None);
         assert_eq!(workspace.sequences.len(), 1);
         assert_eq!(fs::read(b).unwrap(), b"original contents");
+    }
+
+    #[test]
+    fn renaming_preserves_the_active_session_and_missing_references() {
+        let folder = tempfile::tempdir().unwrap();
+        let a = original(folder.path(), "a.png");
+        let b = original(folder.path(), "b.png");
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+        workspace.import(&[b.clone(), a.clone()], None).unwrap();
+        workspace.save_as("Original").unwrap();
+        let id = workspace.active_sequence_id.clone().unwrap();
+        fs::remove_file(&b).unwrap();
+        assert_eq!(workspace.select_sequence(&id).unwrap(), 1);
+
+        let before = workspace.sequences[0].clone();
+        let session_path = folder.path().join(SESSION_FILE);
+        let session_before = fs::read(&session_path).unwrap();
+        workspace.rename_sequence(&id, "  New name  ").unwrap();
+
+        let reloaded = Workspace::load(folder.path().to_owned()).unwrap();
+        assert_eq!(reloaded.active_sequence_id, Some(id));
+        assert_eq!(selected_names(&reloaded), ["a.png"]);
+        assert_eq!(fs::read(session_path).unwrap(), session_before);
+        let renamed = &reloaded.sequences[0];
+        assert_eq!(renamed.name, "New name");
+        assert_eq!(renamed.id, before.id);
+        assert_eq!(renamed.created_at, before.created_at);
+        assert!(renamed.updated_at >= before.updated_at);
+        assert_eq!(renamed.settings, before.settings);
+        assert_eq!(renamed.file_paths, [b, a]);
+    }
+
+    #[test]
+    fn renaming_validates_names_without_switching_sequences() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+        workspace.create_sequence("First").unwrap();
+        let first = workspace.active_sequence_id.clone().unwrap();
+        workspace.create_sequence("Second").unwrap();
+        let second = workspace.sequences[1].clone();
+        let catalog_path = folder.path().join(CATALOG_FILE);
+        let catalog_before = fs::read(&catalog_path).unwrap();
+
+        for invalid in ["", "   ", "second", "with\nnewline", &"a".repeat(81)] {
+            assert!(workspace.rename_sequence(&first, invalid).is_err());
+        }
+        assert!(workspace.rename_sequence("unknown", "New name").is_err());
+        workspace.rename_sequence(&first, "  First  ").unwrap();
+        assert_eq!(fs::read(catalog_path).unwrap(), catalog_before);
+
+        workspace.rename_sequence(&first, "FIRST").unwrap();
+        let reloaded = Workspace::load(folder.path().to_owned()).unwrap();
+        assert_eq!(
+            reloaded.active_sequence_id.as_deref(),
+            Some(second.id.as_str())
+        );
+        assert_eq!(reloaded.sequences[0].name, "FIRST");
+        assert_eq!(reloaded.sequences[1], second);
     }
 
     #[test]

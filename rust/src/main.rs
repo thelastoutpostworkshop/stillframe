@@ -174,17 +174,18 @@ fn notice_badge(ui: &mut egui::Ui, text: &str) {
         });
 }
 
-#[derive(Clone, Copy)]
 enum NameAction {
     New,
     Copy,
+    Rename(String),
 }
 
 impl NameAction {
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
             Self::New => "New sequence",
             Self::Copy => "Save as",
+            Self::Rename(_) => "Rename sequence",
         }
     }
 }
@@ -451,12 +452,23 @@ impl Stillframe {
                                 }
                             });
                     });
-                    let play = ui
-                        .add_enabled(
-                            active.is_some_and(|item| !item.file_paths.is_empty()),
-                            egui::Button::new("Play saved"),
-                        )
-                        .clicked();
+                    let (play, rename) = ui
+                        .horizontal(|ui| {
+                            let play = ui
+                                .add_enabled(
+                                    active.is_some_and(|item| !item.file_paths.is_empty()),
+                                    egui::Button::new("Play saved"),
+                                )
+                                .clicked();
+                            let rename = ui
+                                .add_enabled(
+                                    !self.workspace.sequences.is_empty(),
+                                    egui::Button::new("Rename"),
+                                )
+                                .clicked();
+                            (play, rename)
+                        })
+                        .inner;
                     let delete = ui
                         .add_enabled(
                             active_id.is_some(),
@@ -465,6 +477,15 @@ impl Stillframe {
                         .clicked();
                     if let Some(id) = selected {
                         self.select_sequence(&id);
+                    } else if rename {
+                        if let Some(sequence) = active.or(self.workspace.sequences.first()) {
+                            self.dialog = Some(Dialog::Name {
+                                action: NameAction::Rename(sequence.id.clone()),
+                                name: sequence.name.clone(),
+                                error: None,
+                                focus: true,
+                            });
+                        }
                     } else if let Some(sequence) = active {
                         if delete {
                             self.dialog = Some(Dialog::Delete {
@@ -666,6 +687,37 @@ impl Stillframe {
                     focus,
                 } => {
                     ui.heading(action.title());
+                    if let NameAction::Rename(id) = action
+                        && self.workspace.sequences.len() > 1
+                        && let Some(current) = self
+                            .workspace
+                            .sequences
+                            .iter()
+                            .find(|sequence| &sequence.id == id)
+                    {
+                        ui.label("Saved sequence");
+                        let mut target = current;
+                        egui::ComboBox::from_id_salt("rename-target")
+                            .selected_text(&current.name)
+                            .width(ui.available_width() - 12.0)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for sequence in &self.workspace.sequences {
+                                    if ui
+                                        .selectable_label(sequence.id == current.id, &sequence.name)
+                                        .clicked()
+                                    {
+                                        target = sequence;
+                                    }
+                                }
+                            });
+                        if target.id != current.id {
+                            id.clone_from(&target.id);
+                            name.clone_from(&target.name);
+                            *error = None;
+                            *focus = true;
+                        }
+                    }
                     ui.label("Sequence name");
                     let edit =
                         ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
@@ -685,12 +737,17 @@ impl Stillframe {
                             let result = match action {
                                 NameAction::New => self.workspace.create_sequence(name),
                                 NameAction::Copy => self.workspace.save_as(name),
+                                NameAction::Rename(id) => self.workspace.rename_sequence(id, name),
                             };
                             match result {
                                 Ok(()) => {
-                                    self.refresh_gallery();
-                                    self.gallery.reset_scroll();
-                                    self.status = "Sequence saved".into();
+                                    if matches!(action, NameAction::Rename(_)) {
+                                        self.status = "Sequence renamed".into();
+                                    } else {
+                                        self.refresh_gallery();
+                                        self.gallery.reset_scroll();
+                                        self.status = "Sequence saved".into();
+                                    }
                                     return true;
                                 }
                                 Err(message) => *error = Some(message),
