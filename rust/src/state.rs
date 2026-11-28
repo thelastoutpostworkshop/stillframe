@@ -356,10 +356,6 @@ impl Workspace {
     }
 
     pub fn select_sequence(&mut self, id: &str) -> Result<usize, String> {
-        self.activate_sequence(id, false)
-    }
-
-    fn activate_sequence(&mut self, id: &str, for_playback: bool) -> Result<usize, String> {
         let catalog = self.read_catalog()?;
         let sequence = catalog
             .sequences
@@ -377,9 +373,6 @@ impl Workspace {
         if !sequence.file_paths.is_empty() && next.images.is_empty() {
             return Err("None of the images in this saved sequence are currently available. Reconnect the originals and try again.".into());
         }
-        if for_playback && next.images.is_empty() {
-            return Err("Add at least one image before launching the slideshow.".into());
-        }
         next.ordered_ids = next.images.iter().map(|image| image.id.clone()).collect();
         next.settings = sequence.settings;
         next.active_sequence_id = Some(id.to_owned());
@@ -387,11 +380,6 @@ impl Workspace {
         next.unavailable_session = None;
         self.commit(next, None, true)?;
         Ok(missing)
-    }
-
-    pub fn play_sequence(&mut self, id: &str) -> Result<(Vec<PathBuf>, Settings, usize), String> {
-        let missing = self.activate_sequence(id, true)?;
-        Ok((self.selected_paths(), self.settings, missing))
     }
 
     pub fn delete_sequence(&mut self, id: &str) -> Result<(), String> {
@@ -930,7 +918,8 @@ mod tests {
         let empty = workspace.active_sequence_id.clone().unwrap();
 
         fs::remove_file(&b).unwrap();
-        assert!(workspace.play_sequence(&empty).is_err());
+        assert_eq!(workspace.select_sequence(&empty).unwrap(), 0);
+        assert!(workspace.selected_paths().is_empty());
         assert_eq!(workspace.select_sequence(&first).unwrap(), 1);
         workspace
             .move_image(&image_id(&c), Some(&image_id(&a)))
@@ -942,9 +931,8 @@ mod tests {
         assert_eq!(selected_names(&loaded), ["c.png"]);
 
         original(folder.path(), "b.png");
-        let (paths, _, missing) = workspace.play_sequence(&first).unwrap();
-        assert_eq!(missing, 0);
-        assert_eq!(paths, [b.clone(), c.clone()]);
+        assert_eq!(workspace.select_sequence(&first).unwrap(), 0);
+        assert_eq!(workspace.selected_paths(), [b.clone(), c.clone()]);
         workspace.remove_image(&image_id(&b)).unwrap();
         workspace.remove_image(&image_id(&c)).unwrap();
         assert!(workspace.sequences[0].file_paths.is_empty());

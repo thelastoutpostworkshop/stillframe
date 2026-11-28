@@ -376,21 +376,6 @@ impl Stillframe {
         }
     }
 
-    fn play_saved(&mut self, id: &str, frame: &eframe::Frame, ctx: &egui::Context) {
-        match self.workspace.play_sequence(id) {
-            Ok((paths, settings, missing)) => {
-                self.refresh_gallery();
-                self.gallery.reset_scroll();
-                if missing != 0 {
-                    self.notice = Some(format!("Skipped {missing} unavailable image(s)."));
-                }
-                let player = Player::slideshow(paths, settings);
-                self.start_player(player, frame, ctx);
-            }
-            Err(error) => self.notice = Some(error),
-        }
-    }
-
     fn player_window(&mut self, ctx: &egui::Context) {
         let Some(player) = &mut self.player else {
             return;
@@ -422,7 +407,7 @@ impl Stillframe {
         }
     }
 
-    fn saved_sequence_list(&mut self, ui: &mut egui::Ui, max_height: f32) -> Option<String> {
+    fn saved_sequence_list(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let reveal_active = self.last_list_active != self.workspace.active_sequence_id;
         if reveal_active {
             self.last_list_active
@@ -437,7 +422,6 @@ impl Stillframe {
             ui.spacing_mut().scroll.floating = false;
             egui::ScrollArea::vertical()
                 .id_salt("saved-sequence-list")
-                .max_height(max_height)
                 .min_scrolled_height(SEQUENCE_ROW_HEIGHT)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -490,25 +474,6 @@ impl Stillframe {
                     );
                     ui.separator();
 
-                    let mut settings = self.workspace.settings;
-                    ui.label(RichText::new("Time per image").strong());
-                    let duration_changed = ui
-                        .add(
-                            egui::DragValue::new(&mut settings.duration_seconds)
-                                .range(1.0..=3600.0)
-                                .speed(0.25)
-                                .max_decimals(6)
-                                .suffix(" seconds"),
-                        )
-                        .changed();
-                    let repeat_changed = ui
-                        .checkbox(&mut settings.repeat, "Repeat slideshow")
-                        .changed();
-                    if duration_changed || repeat_changed {
-                        let result = self.workspace.set_settings(settings);
-                        self.saved(result);
-                    }
-                    ui.separator();
                     ui.label(RichText::new("Saved sequences").strong());
                     ui.horizontal(|ui| {
                         for action in [NameAction::New, NameAction::Copy] {
@@ -523,70 +488,106 @@ impl Stillframe {
                         }
                     });
 
-                    let spacing = ui.spacing();
-                    let action_height = spacing.interact_size.y.max(
-                        ui.text_style_height(&egui::TextStyle::Button)
-                            + 2.0 * spacing.button_padding.y,
-                    );
-                    // Reserve the Play/Rename row and the Delete row below the list.
-                    let actions_height = 2.0 * (action_height + spacing.item_spacing.y);
-                    let list_height =
-                        (ui.available_height() - actions_height).max(SEQUENCE_ROW_HEIGHT);
-                    let selected = self.saved_sequence_list(ui, list_height);
-                    let active =
-                        self.workspace.sequences.iter().find(|item| {
-                            Some(&item.id) == self.workspace.active_sequence_id.as_ref()
-                        });
-                    let (play, rename) = ui
-                        .horizontal(|ui| {
-                            let play = ui
-                                .add_enabled(
-                                    active.is_some_and(|item| !item.file_paths.is_empty()),
-                                    egui::Button::new("Play saved"),
-                                )
-                                .clicked();
-                            let rename = ui
-                                .add_enabled(
-                                    !self.workspace.sequences.is_empty(),
-                                    egui::Button::new("Rename"),
-                                )
-                                .clicked();
-                            (play, rename)
-                        })
-                        .inner;
-                    let delete = ui
-                        .add_enabled(active.is_some(), egui::Button::new("Delete saved sequence"))
-                        .clicked();
-                    if let Some(id) = selected {
+                    if let Some(id) = self.saved_sequence_list(ui) {
                         self.select_sequence(&id);
                         ctx.request_repaint();
-                    } else if rename {
-                        if let Some(sequence) = active.or(self.workspace.sequences.first()) {
-                            self.dialog = Some(Dialog::Name {
-                                action: NameAction::Rename(sequence.id.clone()),
-                                name: sequence.name.clone(),
-                                error: None,
-                                focus: true,
-                            });
-                        }
-                    } else if let Some(sequence) = active {
-                        if delete {
-                            self.dialog = Some(Dialog::Delete {
-                                id: sequence.id.clone(),
-                                name: sequence.name.clone(),
-                                error: None,
-                            });
-                        } else if play {
-                            let id = sequence.id.clone();
-                            self.play_saved(&id, frame, ctx);
-                        }
                     }
                 });
             });
     }
 
+    fn organizer_top_bar(&mut self, ctx: &egui::Context, enabled: bool) {
+        egui::TopBottomPanel::top("organizer-toolbar")
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(PAPER).inner_margin(egui::Margin {
+                left: 18,
+                right: 18,
+                top: 18,
+                bottom: 8,
+            }))
+            .show(ctx, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Images").size(24.0).strong());
+                    notice_badge(ui, &self.gallery_images.len().to_string());
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 30.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(&self.status).small().color(MUTED));
+                        },
+                    );
+                });
+                let active = self.workspace.sequences.iter().find(|sequence| {
+                    Some(&sequence.id) == self.workspace.active_sequence_id.as_ref()
+                });
+                let active_name =
+                    active.map_or("Unnamed sequence", |sequence| sequence.name.as_str());
+                ui.label(RichText::new(active_name).color(MUTED));
+
+                let mut settings = self.workspace.settings;
+                let (settings_changed, rename, delete) = ui
+                    .horizontal_wrapped(|ui| {
+                        let duration_changed = ui
+                            .horizontal(|ui| {
+                                let label = ui.label("Time per image");
+                                ui.add(
+                                    egui::DragValue::new(&mut settings.duration_seconds)
+                                        .range(1.0..=3600.0)
+                                        .speed(0.25)
+                                        .max_decimals(6)
+                                        .suffix(" seconds"),
+                                )
+                                .labelled_by(label.id)
+                                .changed()
+                            })
+                            .inner;
+                        let repeat_changed = ui
+                            .checkbox(&mut settings.repeat, "Repeat slideshow")
+                            .changed();
+                        ui.separator();
+                        let rename = ui
+                            .add_enabled(
+                                !self.workspace.sequences.is_empty(),
+                                egui::Button::new("Rename"),
+                            )
+                            .clicked();
+                        let delete = ui
+                            .add_enabled(
+                                active.is_some(),
+                                egui::Button::new("Delete saved sequence"),
+                            )
+                            .clicked();
+                        (duration_changed || repeat_changed, rename, delete)
+                    })
+                    .inner;
+
+                if rename && let Some(sequence) = active.or(self.workspace.sequences.first()) {
+                    self.dialog = Some(Dialog::Name {
+                        action: NameAction::Rename(sequence.id.clone()),
+                        name: sequence.name.clone(),
+                        error: None,
+                        focus: true,
+                    });
+                } else if delete && let Some(sequence) = active {
+                    self.dialog = Some(Dialog::Delete {
+                        id: sequence.id.clone(),
+                        name: sequence.name.clone(),
+                        error: None,
+                    });
+                }
+                if settings_changed {
+                    let result = self.workspace.set_settings(settings);
+                    self.saved(result);
+                }
+            });
+    }
+
     fn organizer(&mut self, ctx: &egui::Context, frame: &eframe::Frame, enabled: bool) {
         self.sidebar(ctx, frame, enabled);
+        self.organizer_top_bar(ctx, enabled);
         egui::TopBottomPanel::bottom("launch")
             .frame(
                 egui::Frame::new()
@@ -634,29 +635,16 @@ impl Stillframe {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(PAPER).inner_margin(18))
+            .frame(egui::Frame::new().fill(PAPER).inner_margin(egui::Margin {
+                left: 18,
+                right: 18,
+                top: 0,
+                bottom: 18,
+            }))
             .show(ctx, |ui| {
                 if !enabled {
                     ui.disable();
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Images").size(24.0).strong());
-                    notice_badge(ui, &self.gallery_images.len().to_string());
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 30.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.label(RichText::new(&self.status).small().color(MUTED));
-                        },
-                    );
-                });
-                let active_name = self
-                    .workspace
-                    .sequences
-                    .iter()
-                    .find(|item| Some(&item.id) == self.workspace.active_sequence_id.as_ref())
-                    .map_or("Unnamed sequence", |sequence| sequence.name.as_str());
-                ui.label(RichText::new(active_name).color(MUTED));
                 ui.horizontal_wrapped(|ui| {
                     let mut settings = self.workspace.settings;
                     ui.label("Thumbnail size");
