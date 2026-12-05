@@ -1,6 +1,6 @@
 [package]
 name = "stillframe"
-version = "1.6.6"
+version = "1.6.7"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -32,6 +32,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ] }
 
 [profile.release]

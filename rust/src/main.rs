@@ -10,6 +10,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
@@ -275,6 +277,8 @@ struct Stillframe {
     initialized: bool,
     dialog: Option<Dialog>,
     notice: Option<String>,
+    explorer_error_sender: Sender<String>,
+    explorer_errors: Receiver<String>,
     status: String,
     player: Option<Player>,
     player_monitor: Option<egui::Rect>,
@@ -290,6 +294,7 @@ impl Stillframe {
     ) -> Self {
         let notice = workspace.warning.clone();
         let gallery_images = workspace.ordered_images().cloned().collect();
+        let (explorer_error_sender, explorer_errors) = mpsc::channel();
         Self {
             workspace,
             last_list_active: None,
@@ -305,6 +310,8 @@ impl Stillframe {
             initialized: false,
             dialog: None,
             notice,
+            explorer_error_sender,
+            explorer_errors,
             status: "Ready".into(),
             player: None,
             player_monitor: None,
@@ -347,6 +354,19 @@ impl Stillframe {
             .pick_files()
         {
             self.import_files(&paths, None);
+        }
+    }
+
+    fn show_image_in_explorer(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let errors = self.explorer_error_sender.clone();
+        let ctx = ctx.clone();
+        if let Err(error) = thread::Builder::new().spawn(move || {
+            if let Err(error) = platform::show_in_explorer(&path) {
+                let _ = errors.send(error);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }) {
+            self.notice = Some(format!("Could not open File Explorer: {error}"));
         }
     }
 
@@ -691,7 +711,7 @@ impl Stillframe {
                 if !self.gallery_images.is_empty() {
                     ui.label(
                         RichText::new(
-                            "Drop files to insert · Drag to reorder · Double-click to preview",
+                            "Drop to insert · Drag to reorder · Double-click to preview · Right-click for file location",
                         )
                         .small()
                         .color(MUTED),
@@ -726,6 +746,9 @@ impl Stillframe {
                             .map(|image| image.path.clone())
                             .collect();
                         self.start_player(Player::preview(paths, index), frame, ctx);
+                    }
+                    Some(GalleryAction::ShowInExplorer(path)) => {
+                        self.show_image_in_explorer(path, ctx);
                     }
                     Some(GalleryAction::Remove(id)) => match self.workspace.remove_image(&id) {
                         Ok(()) => {
@@ -901,6 +924,9 @@ impl Stillframe {
 
 impl eframe::App for Stillframe {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(error) = self.explorer_errors.try_iter().last() {
+            self.notice = Some(error);
+        }
         if !self.initialized {
             self.initialized = true;
             match ExplorerDropTarget::install(frame, ctx) {

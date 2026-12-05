@@ -1,6 +1,6 @@
 # Stillframe for Windows in Rust
 
-Open `../dist/Stillframe-Rust-1.6.6-x64-portable.exe` if you have the prebuilt release. The portable build is unsigned and runs directly on Windows x64.
+Open `../dist/Stillframe-Rust-1.6.7-x64-portable.exe` if you have the prebuilt release. The portable build is unsigned and runs directly on Windows x64.
 
 ## Build from source
 

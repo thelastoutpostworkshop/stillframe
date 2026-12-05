@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -25,6 +25,7 @@ pub(crate) struct Gallery {
 pub(crate) enum GalleryAction {
     Browse,
     Preview(usize),
+    ShowInExplorer(PathBuf),
     Remove(String),
     Move { id: String, before: Option<String> },
 }
@@ -125,6 +126,12 @@ impl Gallery {
                     {
                         action = Some(GalleryAction::Preview(index));
                     }
+                    card.context_menu(|ui| {
+                        if ui.button("Show in File Explorer").clicked() {
+                            action = Some(GalleryAction::ShowInExplorer(image.path.clone()));
+                            ui.close();
+                        }
+                    });
                     let dragging = self.dragged.as_deref() == Some(image.id.as_str());
                     draw_card(
                         ui,

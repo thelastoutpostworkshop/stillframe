@@ -1,6 +1,11 @@
 use std::{
-    cell::RefCell, collections::VecDeque, ffi::OsString, os::windows::ffi::OsStringExt,
-    path::PathBuf, ptr, rc::Rc,
+    cell::RefCell,
+    collections::VecDeque,
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    ptr,
+    rc::Rc,
 };
 
 use eframe::egui::{self, Pos2, Rect};
@@ -13,7 +18,10 @@ use windows::{
             ScreenToClient,
         },
         System::{
-            Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
+            Com::{
+                COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL,
+            },
             Ole::{
                 CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget,
                 IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
@@ -26,10 +34,28 @@ use windows::{
             SystemServices::{MODIFIERKEYS_FLAGS, POWER_REQUEST_CONTEXT_VERSION},
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
         },
-        UI::Shell::{DragQueryFileW, HDROP},
+        UI::Shell::{DragQueryFileW, HDROP, SHOpenFolderAndSelectItems, SHParseDisplayName},
     },
-    core::{PWSTR, Ref, implement},
+    core::{PCWSTR, PWSTR, Ref, implement},
 };
+
+pub fn show_in_explorer(path: &Path) -> Result<(), String> {
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let result = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|err| format!("Could not initialize File Explorer: {err}"))?;
+
+        let mut item = ptr::null_mut();
+        // An empty selection array tells Explorer to open the item's parent and select it.
+        let result = SHParseDisplayName(PCWSTR(wide_path.as_ptr()), None, &mut item, 0, None)
+            .and_then(|()| SHOpenFolderAndSelectItems(item, None, 0));
+        CoTaskMemFree(Some(item.cast()));
+        CoUninitialize();
+        result
+    };
+    result.map_err(|err| format!("Could not show the image in File Explorer: {err}"))
+}
 
 fn window_handle(window: &impl HasWindowHandle) -> Result<HWND, String> {
     let window_handle = window.window_handle().map_err(|err| err.to_string())?;
