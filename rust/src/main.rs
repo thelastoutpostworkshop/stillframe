@@ -31,6 +31,7 @@ const INK: Color32 = Color32::from_rgb(25, 45, 61);
 const MUTED: Color32 = Color32::from_rgb(88, 109, 115);
 const TEAL: Color32 = Color32::from_rgb(33, 124, 114);
 const SEQUENCE_ROW_HEIGHT: f32 = 32.0;
+const SEQUENCE_ROW_GAP: f32 = 4.0;
 const BORDER: Color32 = Color32::from_rgb(214, 225, 218);
 const PAPER: Color32 = Color32::from_rgb(249, 251, 247);
 
@@ -181,6 +182,7 @@ fn saved_sequence_row(
     ui: &mut egui::Ui,
     sequence: &state::Sequence,
     active: bool,
+    draggable: bool,
 ) -> egui::Response {
     let count = sequence.file_paths.len();
     let count = if count == 1 {
@@ -194,7 +196,8 @@ fn saved_sequence_row(
         format!("{}, {count}", sequence.name)
     };
 
-    ui.push_id(&sequence.id, |ui| {
+    let row_id = ui.id().with(&sequence.id);
+    ui.scope_builder(egui::UiBuilder::new().id(row_id), |ui| {
         let marker = egui::Id::new("active-sequence-marker");
         let mut button = egui::Button::selectable(
             active,
@@ -203,6 +206,9 @@ fn saved_sequence_row(
         .min_size(egui::vec2(ui.available_width(), SEQUENCE_ROW_HEIGHT))
         .truncate()
         .right_text(RichText::new(&count).small().color(MUTED));
+        if draggable {
+            button = button.sense(egui::Sense::click_and_drag());
+        }
         if active {
             button = button.fill(Color32::from_rgb(217, 239, 229));
         }
@@ -227,7 +233,12 @@ fn saved_sequence_row(
                 &label,
             )
         });
-        row.on_hover_text(label)
+        let row = row.on_hover_text(label);
+        if draggable {
+            row.on_hover_cursor(egui::CursorIcon::Grab)
+        } else {
+            row
+        }
     })
     .inner
 }
@@ -261,6 +272,8 @@ enum Dialog {
         error: Option<String>,
     },
 }
+
+struct SequenceDrag(String);
 
 struct Stillframe {
     workspace: Workspace,
@@ -438,31 +451,98 @@ impl Stillframe {
             return None;
         }
 
-        ui.scope(|ui| {
-            ui.spacing_mut().scroll.floating = false;
-            egui::ScrollArea::vertical()
-                .id_salt("saved-sequence-list")
-                .min_scrolled_height(SEQUENCE_ROW_HEIGHT)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let mut selected = None;
-                    for sequence in &self.workspace.sequences {
-                        let active =
-                            self.workspace.active_sequence_id.as_ref() == Some(&sequence.id);
-                        let row = saved_sequence_row(ui, sequence, active);
-                        if (active && reveal_active) || row.gained_focus() {
-                            row.scroll_to_me(None);
+        let draggable = self.workspace.sequences.len() > 1;
+        let (selected, reorder) = ui
+            .scope(|ui| {
+                ui.spacing_mut().scroll.floating = false;
+                egui::ScrollArea::vertical()
+                    .id_salt("saved-sequence-list")
+                    .min_scrolled_height(SEQUENCE_ROW_HEIGHT)
+                    .auto_shrink([false, true])
+                    .show_viewport(ui, |ui, viewport| {
+                        ui.spacing_mut().item_spacing.y = SEQUENCE_ROW_GAP;
+                        let pointer = ui.ctx().pointer_interact_pos();
+                        let mut selected = None;
+                        let mut insertion = None;
+                        let mut rows = egui::Rect::NOTHING;
+                        for sequence in &self.workspace.sequences {
+                            let active =
+                                self.workspace.active_sequence_id.as_ref() == Some(&sequence.id);
+                            let row = saved_sequence_row(ui, sequence, active, draggable);
+                            if (active && reveal_active) || row.gained_focus() {
+                                row.scroll_to_me(None);
+                            }
+                            if row.clicked() {
+                                selected = Some(sequence.id.clone());
+                            }
+                            if row.drag_started_by(egui::PointerButton::Primary) {
+                                egui::DragAndDrop::set_payload(
+                                    ui.ctx(),
+                                    SequenceDrag(sequence.id.clone()),
+                                );
+                            }
+                            rows = rows.union(row.rect);
+                            if insertion.is_none()
+                                && pointer.is_some_and(|pos| pos.y < row.rect.center().y)
+                            {
+                                insertion =
+                                    Some((&sequence.id, row.rect.top() - SEQUENCE_ROW_GAP / 2.0));
+                            }
                         }
-                        if row.clicked() {
-                            selected = Some(sequence.id.clone());
+
+                        let ctx = ui.ctx();
+                        let Some(dragged) = egui::DragAndDrop::payload::<SequenceDrag>(ctx) else {
+                            return (selected, None);
+                        };
+                        if !ui.is_enabled() || !ui.input(|input| input.focused) {
+                            egui::DragAndDrop::clear_payload(ctx);
+                            return (selected, None);
                         }
-                    }
-                    selected
-                })
-                .inner
-        })
-        .inner
+                        let visible = rows.intersect(ui.clip_rect());
+                        let Some(pointer) = pointer.filter(|pos| visible.contains(*pos)) else {
+                            return (selected, None);
+                        };
+
+                        let (before, y) =
+                            insertion.map_or((None, rows.bottom()), |(id, y)| (Some(id), y));
+                        let y = y.clamp(visible.top(), visible.bottom());
+                        ui.painter()
+                            .hline(visible.x_range(), y, egui::Stroke::new(2.0_f32, TEAL));
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if ui.input(|input| {
+                            input.pointer.button_released(egui::PointerButton::Primary)
+                        }) {
+                            egui::DragAndDrop::clear_payload(ctx);
+                            return (selected, Some((dragged, before.cloned())));
+                        }
+
+                        let edge = 24.0_f32.min(visible.height() * 0.25);
+                        let delta = if pointer.y < visible.top() + edge && viewport.top() > 0.0 {
+                            visible.top() + edge - pointer.y
+                        } else if pointer.y > visible.bottom() - edge
+                            && viewport.bottom() < rows.height()
+                        {
+                            visible.bottom() - edge - pointer.y
+                        } else {
+                            0.0
+                        };
+                        if delta != 0.0 {
+                            ui.scroll_with_delta_animation(
+                                egui::vec2(0.0, delta * 0.5),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                        }
+                        (selected, None)
+                    })
+                    .inner
+            })
+            .inner;
+        if let Some((dragged, before)) = reorder {
+            let result = self.workspace.move_sequence(&dragged.0, before.as_deref());
+            self.saved(result);
+        }
+        selected
     }
 
     fn sidebar(&mut self, ctx: &egui::Context, frame: &eframe::Frame, enabled: bool) {
@@ -969,5 +1049,77 @@ fn runtime_label(total: f64) -> String {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
     } else {
         format!("{}h {:02}m", seconds / 3600, (seconds / 60) % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_rows_select_on_click_and_reorder_only_when_dropped_in_the_list() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings_dir = folder.path().to_owned();
+        let mut workspace = Workspace::load(settings_dir.clone()).unwrap();
+        for name in ["First", "Second", "Third"] {
+            workspace.create_sequence(name).unwrap();
+        }
+        let selected_id = workspace.sequences[1].id.clone();
+        let mut app = Stillframe::new(workspace, WindowState::default(), settings_dir, None);
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+
+        let row_step = SEQUENCE_ROW_HEIGHT + SEQUENCE_ROW_GAP;
+        let first = egui::pos2(60.0, SEQUENCE_ROW_HEIGHT / 2.0);
+        let second = first + egui::vec2(0.0, row_step);
+        let last_lower_half = first + egui::vec2(0.0, row_step * 2.0 + 8.0);
+        let outside = first + egui::vec2(0.0, row_step * 4.0);
+        let mut frame = |pos, pressed| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        if let Some(id) = app.saved_sequence_list(ui) {
+                            app.select_sequence(&id);
+                        }
+                    });
+            });
+        };
+
+        frame(first, None);
+        frame(second, Some(true));
+        frame(second, Some(false));
+        frame(first, Some(true));
+        frame(last_lower_half, None);
+        frame(last_lower_half, Some(false));
+        frame(second, Some(true));
+        frame(outside, None);
+        frame(outside, Some(false));
+
+        let names: Vec<_> = app
+            .workspace
+            .sequences
+            .iter()
+            .map(|sequence| sequence.name.as_str())
+            .collect();
+        assert_eq!(names, ["Second", "Third", "First"]);
+        assert_eq!(app.workspace.active_sequence_id, Some(selected_id));
     }
 }

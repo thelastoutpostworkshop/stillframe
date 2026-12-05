@@ -355,6 +355,33 @@ impl Workspace {
         self.commit(next, Some(&catalog), false)
     }
 
+    pub fn move_sequence(&mut self, id: &str, before: Option<&str>) -> Result<(), String> {
+        let catalog = self.read_catalog()?;
+        let start = catalog
+            .sequences
+            .iter()
+            .position(|sequence| sequence.id == id)
+            .ok_or_else(|| "That saved sequence no longer exists.".to_owned())?;
+        let anchor = match before {
+            Some(before_id) => catalog
+                .sequences
+                .iter()
+                .position(|sequence| sequence.id == before_id)
+                .ok_or_else(|| "The destination sequence no longer exists.".to_owned())?,
+            None => catalog.sequences.len(),
+        };
+        let destination = if start < anchor { anchor - 1 } else { anchor };
+        if start == destination {
+            return Ok(());
+        }
+
+        let mut next = self.clone();
+        next.sequences = catalog.sequences.clone();
+        let sequence = next.sequences.remove(start);
+        next.sequences.insert(destination, sequence);
+        self.commit(next, Some(&catalog), false)
+    }
+
     pub fn select_sequence(&mut self, id: &str) -> Result<usize, String> {
         let catalog = self.read_catalog()?;
         let sequence = catalog
@@ -998,6 +1025,50 @@ mod tests {
         );
         assert_eq!(reloaded.sequences[0].name, "FIRST");
         assert_eq!(reloaded.sequences[1], second);
+    }
+
+    #[test]
+    fn moving_sequences_saves_catalog_order_and_preserves_the_active_session() {
+        let folder = tempfile::tempdir().unwrap();
+        let a = original(folder.path(), "a.png");
+        let b = original(folder.path(), "b.png");
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+        workspace.create_sequence("First").unwrap();
+        workspace.create_sequence("Second").unwrap();
+        workspace.import(&[b, a], None).unwrap();
+        workspace.save_as("Third").unwrap();
+        let original_order = workspace.sequences.clone();
+        let [first, second, third] = original_order.as_slice() else {
+            panic!("expected three saved sequences");
+        };
+        let session_path = folder.path().join(SESSION_FILE);
+        let session_before = fs::read(&session_path).unwrap();
+
+        workspace.move_sequence(&first.id, Some(&third.id)).unwrap();
+        workspace
+            .move_sequence(&third.id, Some(&second.id))
+            .unwrap();
+        workspace.move_sequence(&second.id, None).unwrap();
+
+        let catalog_path = folder.path().join(CATALOG_FILE);
+        let catalog_after = fs::read(&catalog_path).unwrap();
+        assert!(workspace.move_sequence("unknown", None).is_err());
+        assert!(workspace.move_sequence(&first.id, Some("unknown")).is_err());
+        workspace.move_sequence(&first.id, Some(&first.id)).unwrap();
+        assert_eq!(fs::read(catalog_path).unwrap(), catalog_after);
+        assert_eq!(fs::read(session_path).unwrap(), session_before);
+
+        let reloaded = Workspace::load(folder.path().to_owned()).unwrap();
+        assert_eq!(
+            reloaded.sequences,
+            [third.clone(), first.clone(), second.clone()]
+        );
+        assert_eq!(workspace.sequences, reloaded.sequences);
+        assert_eq!(
+            reloaded.active_sequence_id.as_deref(),
+            Some(third.id.as_str())
+        );
+        assert_eq!(selected_names(&reloaded), ["b.png", "a.png"]);
     }
 
     #[test]
