@@ -10,6 +10,12 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use uuid::{Uuid, Version};
 
+mod relink;
+pub use relink::{ImageScan, MissingFolder};
+
+#[cfg(test)]
+mod relink_tests;
+
 const SESSION_FILE: &str = "slideshow-session.json";
 const CATALOG_FILE: &str = "saved-sequences.json";
 const WINDOW_FILE: &str = "window-state.json";
@@ -69,6 +75,7 @@ pub struct Image {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    available: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,24 +170,17 @@ impl Workspace {
 
         if version == Some(2.0) {
             if let Some(paths) = saved["filePaths"].as_array() {
-                let mut aliases = HashMap::new();
-                let images = paths.iter().filter_map(Value::as_str).filter_map(|path| {
-                    let original = Path::new(path);
-                    let image = resolve_image(original)?;
-                    aliases.insert(image_id(original), image.id.clone());
-                    Some(image)
-                });
+                let images = paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|path| image_reference(Path::new(path)));
                 workspace.replace_images(images);
                 let inventory = workspace
                     .images
                     .iter()
                     .map(|image| json!(image.id))
                     .collect();
-                workspace.ordered_ids =
-                    reconcile(&workspace.images, ordered, Some(&inventory), &aliases);
-                if !paths.is_empty() && workspace.images.is_empty() {
-                    workspace.unavailable_session = Some(saved.clone());
-                }
+                workspace.ordered_ids = reconcile(&workspace.images, ordered, Some(&inventory));
             }
             workspace.active_sequence_id = saved["activeSequenceId"]
                 .as_str()
@@ -192,12 +192,8 @@ impl Workspace {
             match scan_legacy_folder(Path::new(folder)) {
                 Ok(images) => {
                     workspace.replace_images(images);
-                    workspace.ordered_ids = reconcile(
-                        &workspace.images,
-                        ordered,
-                        saved["imageIds"].as_array(),
-                        &HashMap::new(),
-                    );
+                    workspace.ordered_ids =
+                        reconcile(&workspace.images, ordered, saved["imageIds"].as_array());
                     migrated = true;
                 }
                 Err(_) => workspace.unavailable_session = Some(saved.clone()),
@@ -206,10 +202,24 @@ impl Workspace {
 
         match workspace.read_catalog() {
             Ok(catalog) => {
-                if let Some(id) = &workspace.active_sequence_id
-                    && !catalog.sequences.iter().any(|sequence| sequence.id == *id)
-                {
-                    workspace.active_sequence_id = None;
+                if let Some(id) = &workspace.active_sequence_id {
+                    if let Some(active) =
+                        catalog.sequences.iter().find(|sequence| &sequence.id == id)
+                    {
+                        // Older sessions omitted missing files even when the saved sequence kept them.
+                        workspace.ordered_ids.clear();
+                        for path in &active.file_paths {
+                            let id = image_id(path);
+                            if !workspace.positions.contains_key(&id)
+                                && let Some(image) = image_reference(path)
+                            {
+                                workspace.insert_image(image);
+                            }
+                            workspace.ordered_ids.push(id);
+                        }
+                    } else {
+                        workspace.active_sequence_id = None;
+                    }
                 }
                 workspace.sequences = catalog.sequences;
             }
@@ -222,6 +232,16 @@ impl Workspace {
     }
 
     pub fn ordered_images(&self) -> impl Iterator<Item = &Image> {
+        self.selected_images().filter(|image| image.available)
+    }
+
+    pub fn missing_count(&self) -> usize {
+        self.selected_images()
+            .filter(|image| !image.available)
+            .count()
+    }
+
+    fn selected_images(&self) -> impl Iterator<Item = &Image> {
         self.ordered_ids
             .iter()
             .filter_map(|id| self.image_by_id(id))
@@ -265,14 +285,25 @@ impl Workspace {
         let Some(start) = self.ordered_ids.iter().position(|selected| selected == id) else {
             return Err("Choose an image in the current sequence.".into());
         };
-        let anchor = insertion_index(&self.ordered_ids, before_id);
-        let destination = if start < anchor { anchor - 1 } else { anchor };
-        if start == destination {
+        // Keep hidden missing files with the visible card that follows them.
+        let group_start = |index: usize| {
+            self.ordered_ids[..index]
+                .iter()
+                .rposition(|id| self.image_by_id(id).is_some_and(|image| image.available))
+                .map_or(0, |previous| previous + 1)
+        };
+        let anchor = group_start(insertion_index(&self.ordered_ids, before_id));
+        let first = group_start(start);
+        let end = start + 1;
+        if (first..=end).contains(&anchor) {
             return Ok(());
         }
         let mut next = self.clone();
-        let id = next.ordered_ids.remove(start);
-        next.ordered_ids.insert(destination, id);
+        if anchor < first {
+            next.ordered_ids[anchor..end].rotate_right(end - first);
+        } else {
+            next.ordered_ids[first..anchor].rotate_left(end - first);
+        }
         self.save_change(next)
     }
 
@@ -394,13 +425,13 @@ impl Workspace {
             sequence
                 .file_paths
                 .iter()
-                .filter_map(|path| resolve_image(path)),
+                .filter_map(|path| image_reference(path)),
         );
-        let missing = sequence.file_paths.len() - next.images.len();
-        if !sequence.file_paths.is_empty() && next.images.is_empty() {
-            return Err("None of the images in this saved sequence are currently available. Reconnect the originals and try again.".into());
-        }
         next.ordered_ids = next.images.iter().map(|image| image.id.clone()).collect();
+        let missing = next.missing_count();
+        if !sequence.file_paths.is_empty() && next.ordered_images().next().is_none() {
+            return Err("None of the images in this sequence are available. Use Locate missing images, then select the sequence again.".into());
+        }
         next.settings = sequence.settings;
         next.active_sequence_id = Some(id.to_owned());
         next.sequences = catalog.sequences;
@@ -446,7 +477,7 @@ impl Workspace {
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
-        self.ordered_images()
+        self.selected_images()
             .map(|image| image.path.clone())
             .collect()
     }
@@ -466,9 +497,8 @@ impl Workspace {
             .iter_mut()
             .find(|sequence| sequence.id == active_id)
         {
-            let retained = retain_missing_paths(&sequence.file_paths, selected, &self.positions);
-            if sequence.file_paths != retained || sequence.settings != next.settings {
-                sequence.file_paths = retained;
+            if sequence.file_paths != selected || sequence.settings != next.settings {
+                sequence.file_paths = selected;
                 sequence.settings = next.settings;
                 sequence.mark_updated();
             }
@@ -626,49 +656,18 @@ fn insertion_index(ids: &[String], before_id: Option<&str>) -> usize {
         .unwrap_or(ids.len())
 }
 
-fn retain_missing_paths(
-    saved: &[PathBuf],
-    selected: Vec<PathBuf>,
-    known: &HashMap<String, usize>,
-) -> Vec<PathBuf> {
-    let selected_ids: HashSet<_> = selected.iter().map(|path| image_id(path)).collect();
-    let mut before = HashMap::new();
-    let mut pending = Vec::new();
-    for path in saved {
-        let id = image_id(path);
-        if selected_ids.contains(&id) {
-            if !pending.is_empty() {
-                before.insert(id, std::mem::take(&mut pending));
-            }
-        } else if !known.contains_key(&id) {
-            pending.push(path.clone());
-        }
-    }
-    let mut merged = Vec::new();
-    for path in selected {
-        if let Some(missing) = before.remove(&image_id(&path)) {
-            merged.extend(missing);
-        }
-        merged.push(path);
-    }
-    merged.extend(pending);
-    merged
-}
-
 fn reconcile(
     images: &[Image],
     ordered: Option<&Vec<Value>>,
     previous: Option<&Vec<Value>>,
-    aliases: &HashMap<String, String>,
 ) -> Vec<String> {
     let available: HashSet<_> = images.iter().map(|image| image.id.as_str()).collect();
-    let resolve_id = |id: &str| aliases.get(id).map(String::as_str).unwrap_or(id).to_owned();
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     if let Some(ordered) = ordered {
-        for id in ordered.iter().filter_map(Value::as_str).map(resolve_id) {
-            if available.contains(id.as_str()) && seen.insert(id.clone()) {
-                result.push(id);
+        for id in ordered.iter().filter_map(Value::as_str) {
+            if available.contains(id) && seen.insert(id.to_owned()) {
+                result.push(id.to_owned());
             }
         }
     }
@@ -677,13 +676,12 @@ fn reconcile(
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(resolve_id)
             .collect()
     } else {
         HashSet::new()
     };
     for image in images {
-        if !previous.contains(&image.id) && seen.insert(image.id.clone()) {
+        if !previous.contains(image.id.as_str()) && seen.insert(image.id.clone()) {
             result.push(image.id.clone());
         }
     }
@@ -742,6 +740,16 @@ fn resolve_image(path: &Path) -> Option<Image> {
     file_record(compatible_path(&canonical))
 }
 
+// Keep the original path and its position even while the file is offline.
+fn image_reference(path: &Path) -> Option<Image> {
+    if !path.is_absolute() || !supported_image(path) || path.to_string_lossy().contains('\0') {
+        return None;
+    }
+    let mut image = file_record(compatible_path(path))?;
+    image.available = path.is_file();
+    Some(image)
+}
+
 fn file_record(path: PathBuf) -> Option<Image> {
     path.to_str()?;
     let name = path.file_name()?.to_str()?.to_owned();
@@ -749,6 +757,7 @@ fn file_record(path: PathBuf) -> Option<Image> {
         id: image_id(&path),
         name,
         path,
+        available: true,
     })
 }
 

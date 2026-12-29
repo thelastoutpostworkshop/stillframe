@@ -2,7 +2,7 @@
 
 Stillframe is a native Windows app written in Rust for organizing images and playing fullscreen slideshows.
 
-If you have the prebuilt release, open `dist/Stillframe-Rust-1.6.8-x64-portable.exe`. The portable build is unsigned and runs directly on Windows x64.
+If you have the prebuilt release, open `dist/Stillframe-Rust-1.6.10-x64-portable.exe`. The portable build is unsigned and runs directly on Windows x64.
 
 ## Build from source
 
@@ -30,8 +30,14 @@ To rename a saved sequence, click **Rename** in the top bar, choose the sequence
 
 The gallery works with JPEG, PNG, BMP, GIF, WebP, and AVIF. Fullscreen playback animates GIF, WebP, and APNG. AVIF is displayed as a still image. Gallery thumbnails show a still frame generated in memory from the original file.
 
+## Find moved images
+
+Click **Locate missing images** in the sidebar. Next to the original folder, click **Choose folder…** and select the folder that now contains the images. Stillframe updates missing links in the current slideshow and every saved sequence that used that original folder. You can do this even when none of the images in a saved sequence will open.
+
+Stillframe matches filenames directly inside the chosen folder. It leaves working links alone, skips duplicates, and keeps unmatched paths for another attempt. If you combined several original folders, choose the same destination for each one. Image files stay where you put them.
+
 ## Existing sequences and settings
 
-Stillframe stores your workspace, saved sequences, and window settings in `%APPDATA%\Stillframe Rust`. When it first creates this folder, it copies any existing settings and sequences from `%APPDATA%\stillframe`. The original settings stay in place. Sequences reference your image files, so keep those files in their original locations.
+Stillframe stores your workspace, saved sequences, and window settings in `%APPDATA%\Stillframe Rust`. When it first creates this folder, it copies any existing settings and sequences from `%APPDATA%\stillframe`. The original settings stay in place.
 
 Set `STILLFRAME_RUST_USER_DATA` to a different directory to run with isolated settings for development or testing.

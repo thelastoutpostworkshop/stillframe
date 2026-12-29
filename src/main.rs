@@ -20,7 +20,7 @@ use gallery::{Gallery, GalleryAction};
 use media::ImageCache;
 use platform::{DisplayWakeGuard, ExplorerDropTarget};
 use player::Player;
-use state::{WindowState, Workspace};
+use state::{ImageScan, MissingFolder, WindowState, Workspace};
 
 const SETTINGS_FILES: [&str; 3] = [
     "slideshow-session.json",
@@ -184,12 +184,7 @@ fn saved_sequence_row(
     active: bool,
     draggable: bool,
 ) -> egui::Response {
-    let count = sequence.file_paths.len();
-    let count = if count == 1 {
-        "1 image".to_owned()
-    } else {
-        format!("{count} images")
-    };
+    let count = image_count(sequence.file_paths.len());
     let label = if active {
         format!("{}, {count}, active", sequence.name)
     } else {
@@ -260,6 +255,11 @@ impl NameAction {
 }
 
 enum Dialog {
+    Scanning(Receiver<Result<ImageScan, String>>),
+    Locate {
+        folders: Vec<MissingFolder>,
+        message: Option<String>,
+    },
     Name {
         action: NameAction,
         name: String,
@@ -305,7 +305,10 @@ impl Stillframe {
         settings_dir: PathBuf,
         icon: Option<Arc<egui::IconData>>,
     ) -> Self {
-        let notice = workspace.warning.clone();
+        let notice = workspace
+            .warning
+            .clone()
+            .or_else(|| missing_notice(workspace.missing_count()));
         let gallery_images = workspace.ordered_images().cloned().collect();
         let (explorer_error_sender, explorer_errors) = mpsc::channel();
         Self {
@@ -370,6 +373,110 @@ impl Stillframe {
         }
     }
 
+    fn locate_images(&mut self, ctx: &egui::Context) {
+        // Checking disconnected drives can take time. Keep the organizer responsive.
+        let workspace = self.workspace.clone();
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        match thread::Builder::new().spawn(move || {
+            let _ = sender.send(workspace.scan_images());
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }) {
+            Ok(_) => self.dialog = Some(Dialog::Scanning(receiver)),
+            Err(error) => self.notice = Some(format!("Could not check image locations. {error}")),
+        }
+    }
+
+    fn locate_dialog(
+        &mut self,
+        ui: &mut egui::Ui,
+        folders: &mut Vec<MissingFolder>,
+        message: &mut Option<String>,
+        choose_folder: impl FnOnce() -> Option<PathBuf>,
+    ) -> bool {
+        ui.set_width(460.0);
+        ui.heading("Locate missing images");
+        if !folders.is_empty() {
+            ui.label("Choose where you moved the images. Stillframe matches filenames in this slideshow and all saved sequences. Only missing links change.");
+            ui.add_space(4.0);
+            let mut chosen = None;
+            egui::ScrollArea::vertical()
+                .max_height(245.0)
+                .show(ui, |ui| {
+                    for (index, folder) in folders.iter().enumerate() {
+                        ui.separator();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(folder.path.display().to_string()).strong(),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} missing", image_count(folder.count)))
+                                    .color(MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(primary_button("Choose folder…")).clicked() {
+                                        chosen = Some(index);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+            if let Some(index) = chosen
+                && let Some(new) = choose_folder()
+            {
+                *message = Some(self.relink_images(folders, index, &new));
+            }
+        }
+        if let Some(message) = message {
+            ui.label(message.as_str());
+        } else if folders.is_empty() {
+            ui.label("No missing images found.");
+        }
+        ui.separator();
+        ui.button("Close").clicked()
+    }
+
+    fn relink_images(
+        &mut self,
+        folders: &mut Vec<MissingFolder>,
+        index: usize,
+        new: &Path,
+    ) -> String {
+        let report = match self.workspace.relink_folder(&folders[index].path, new) {
+            Ok(report) => report,
+            Err(error) => return error,
+        };
+        let mut message = if report.images > 0 {
+            self.refresh_gallery();
+            self.notice = missing_notice(self.workspace.missing_count());
+            self.status = format!("Relinked {}", image_count(report.images));
+            let scope = match report.sequences {
+                0 => "this slideshow".to_owned(),
+                1 => "1 saved sequence".to_owned(),
+                n => format!("{n} saved sequences"),
+            };
+            format!("{} in {scope}.", self.status)
+        } else {
+            "No links changed.".to_owned()
+        };
+        if report.remaining == 0 {
+            folders.remove(index);
+        } else {
+            folders[index].count = report.remaining;
+            message.push_str(&format!(
+                " {} still missing. Check that the folder contains the original filenames. Duplicates are skipped.",
+                image_count(report.remaining)
+            ));
+        }
+        message
+    }
+
     fn show_image_in_explorer(&mut self, path: PathBuf, ctx: &egui::Context) {
         let errors = self.explorer_error_sender.clone();
         let ctx = ctx.clone();
@@ -399,11 +506,7 @@ impl Stillframe {
                 self.refresh_gallery();
                 self.gallery.reset_scroll();
                 self.status = "Saved sequence loaded".into();
-                if missing != 0 {
-                    self.notice = Some(format!(
-                        "Skipped {missing} unavailable image(s). The saved sequence retains those files."
-                    ));
-                }
+                self.notice = missing_notice(missing);
             }
             Err(error) => self.notice = Some(error),
         }
@@ -572,6 +675,16 @@ impl Stillframe {
                             .small()
                             .color(MUTED),
                     );
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::Button::new("Locate missing images"),
+                        )
+                        .on_hover_text("Find a moved folder for all saved sequences")
+                        .clicked()
+                    {
+                        self.locate_images(ctx);
+                    }
                     ui.separator();
 
                     ui.label(RichText::new("Saved sequences").strong());
@@ -847,13 +960,52 @@ impl Stillframe {
             });
     }
 
-    fn show_dialog(&mut self, ctx: &egui::Context) {
+    fn show_dialog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
+        if let Dialog::Scanning(receiver) = &dialog {
+            match receiver.try_recv() {
+                Ok(Ok(scan)) => {
+                    self.workspace.apply_scan(&scan);
+                    // Old thumbnails can include failed loads from a disconnected drive.
+                    self.images = ImageCache::default();
+                    self.refresh_gallery();
+                    self.notice = missing_notice(self.workspace.missing_count());
+                    dialog = Dialog::Locate {
+                        folders: scan.folders,
+                        message: None,
+                    }
+                }
+                Ok(Err(error)) => {
+                    self.notice = Some(error);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.notice = Some("Could not finish checking image locations.".into());
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let response = egui::Modal::new(egui::Id::new("sequence-dialog")).show(ctx, |ui| {
             ui.set_width(320.0);
             match &mut dialog {
+                Dialog::Scanning(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking image locations…");
+                    });
+                    ui.button("Cancel").clicked()
+                }
+                Dialog::Locate { folders, message } => {
+                    self.locate_dialog(ui, folders, message, || {
+                        rfd::FileDialog::new()
+                            .set_parent(frame)
+                            .set_title("Choose the new folder containing the images")
+                            .pick_folder()
+                    })
+                }
                 Dialog::Name {
                     action,
                     name,
@@ -920,6 +1072,8 @@ impl Stillframe {
                                     } else {
                                         self.refresh_gallery();
                                         self.gallery.reset_scroll();
+                                        self.notice =
+                                            missing_notice(self.workspace.missing_count());
                                         self.status = "Sequence saved".into();
                                     }
                                     return true;
@@ -1029,7 +1183,7 @@ impl eframe::App for Stillframe {
             target.set_enabled(enabled);
         }
         self.organizer(ctx, frame, enabled);
-        self.show_dialog(ctx);
+        self.show_dialog(ctx, frame);
         self.player_window(ctx);
         self.track_window(ctx);
     }
@@ -1039,6 +1193,23 @@ impl eframe::App for Stillframe {
         self.wake_guard = None;
         self.save_window();
     }
+}
+
+fn image_count(count: usize) -> String {
+    if count == 1 {
+        "1 image".into()
+    } else {
+        format!("{count} images")
+    }
+}
+
+fn missing_notice(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{} missing. Use Locate missing images to choose a new folder.",
+            image_count(count)
+        )
+    })
 }
 
 fn runtime_label(total: f64) -> String {
@@ -1055,6 +1226,86 @@ fn runtime_label(total: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_a_folder_in_the_dialog_refreshes_the_gallery_and_shared_sequences() {
+        let settings = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let path = old.path().join("photo.png");
+        fs::write(&path, b"fixture").unwrap();
+        let mut workspace = Workspace::load(settings.path().to_owned()).unwrap();
+        workspace.import(std::slice::from_ref(&path), None).unwrap();
+        workspace.save_as("First").unwrap();
+        workspace.save_as("Second").unwrap();
+        let moved = new.path().join("photo.png");
+        fs::rename(path, &moved).unwrap();
+        let workspace = Workspace::load(settings.path().to_owned()).unwrap();
+        let mut folders = workspace.scan_images().unwrap().folders;
+        let mut app = Stillframe::new(
+            workspace,
+            WindowState::default(),
+            settings.path().to_owned(),
+            None,
+        );
+        assert!(app.gallery_images.is_empty());
+        assert!(app.notice.is_some());
+
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut message = None;
+        let mut render = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 640.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::Modal::new(egui::Id::new("locate-test")).show(ctx, |ui| {
+                    app.locate_dialog(ui, &mut folders, &mut message, || {
+                        Some(new.path().to_owned())
+                    });
+                });
+            })
+        };
+        let _ = render(vec![]);
+        let output = render(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Choose folder…" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("folder picker button");
+        for pressed in [true, false] {
+            let _ = render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(folders.is_empty());
+        assert!(app.notice.is_none());
+        assert_eq!(app.gallery_images.len(), 1);
+        assert_eq!(
+            fs::canonicalize(&app.gallery_images[0].path).unwrap(),
+            fs::canonicalize(moved).unwrap()
+        );
+        assert_eq!(
+            message.as_deref(),
+            Some("Relinked 1 image in 2 saved sequences.")
+        );
+    }
 
     #[test]
     fn sequence_rows_select_on_click_and_reorder_only_when_dropped_in_the_list() {
