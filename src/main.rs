@@ -136,7 +136,7 @@ fn import_electron_settings(source: &Path, destination: &Path) -> io::Result<()>
 
 fn application_icon() -> Option<Arc<egui::IconData>> {
     let image = image::load_from_memory_with_format(
-        include_bytes!("../../assets/icon.ico"),
+        include_bytes!("../assets/icon.ico"),
         image::ImageFormat::Ico,
     )
     .ok()?

@@ -1,6 +1,5 @@
-node_modules/
-dist/
-artifacts/
-.cache/
+/target/
+/dist/
+/.cache/
 *.log
 .DS_Store
