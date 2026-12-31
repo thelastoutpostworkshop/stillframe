@@ -254,8 +254,16 @@ impl NameAction {
     }
 }
 
+enum ScanAction {
+    Locate,
+    Shuffle,
+}
+
 enum Dialog {
-    Scanning(Receiver<Result<ImageScan, String>>),
+    Scanning {
+        action: ScanAction,
+        receiver: Receiver<Result<ImageScan, String>>,
+    },
     Locate {
         folders: Vec<MissingFolder>,
         message: Option<String>,
@@ -373,7 +381,7 @@ impl Stillframe {
         }
     }
 
-    fn locate_images(&mut self, ctx: &egui::Context) {
+    fn scan_images(&mut self, ctx: &egui::Context, action: ScanAction) {
         // Checking disconnected drives can take time. Keep the organizer responsive.
         let workspace = self.workspace.clone();
         let (sender, receiver) = mpsc::channel();
@@ -382,7 +390,7 @@ impl Stillframe {
             let _ = sender.send(workspace.scan_images());
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }) {
-            Ok(_) => self.dialog = Some(Dialog::Scanning(receiver)),
+            Ok(_) => self.dialog = Some(Dialog::Scanning { action, receiver }),
             Err(error) => self.notice = Some(format!("Could not check image locations. {error}")),
         }
     }
@@ -683,7 +691,7 @@ impl Stillframe {
                         .on_hover_text("Find a moved folder for all saved sequences")
                         .clicked()
                     {
-                        self.locate_images(ctx);
+                        self.scan_images(ctx, ScanAction::Locate);
                     }
                     ui.separator();
 
@@ -813,12 +821,16 @@ impl Stillframe {
                 }
                 ui.horizontal_centered(|ui| {
                     let count = self.gallery_images.len();
+                    let can_shuffle = !self.workspace.ordered_ids.is_empty()
+                        || self.workspace.sequences.iter().any(|s| !s.file_paths.is_empty());
                     ui.vertical(|ui| {
                         let total = count as f64 * self.workspace.settings.duration_seconds;
-                        let title = if count == 0 {
+                        let title = if count == 0 && can_shuffle {
+                            "No images in this gallery".into()
+                        } else if count == 0 {
                             "Add images to start".into()
                         } else {
-                            format!("{count} images · {} per pass", runtime_label(total))
+                            format!("{} in gallery · {} per pass", image_count(count), runtime_label(total))
                         };
                         ui.label(RichText::new(title).strong());
                         ui.label(
@@ -842,6 +854,13 @@ impl Stillframe {
                                 frame,
                                 ctx,
                             );
+                        }
+                        if ui
+                            .add_enabled(can_shuffle, egui::Button::new("Shuffle all sequences"))
+                            .on_hover_text("Play each image from this gallery and all saved sequences once per pass in random order.")
+                            .clicked()
+                        {
+                            self.scan_images(ctx, ScanAction::Shuffle);
                         }
                     });
                 });
@@ -964,8 +983,24 @@ impl Stillframe {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
-        if let Dialog::Scanning(receiver) = &dialog {
+        if let Dialog::Scanning { action, receiver } = &dialog {
             match receiver.try_recv() {
+                Ok(Ok(scan)) if matches!(action, ScanAction::Shuffle) => {
+                    let paths = scan.into_available_paths();
+                    if paths.is_empty() {
+                        self.notice = Some(
+                            "No images are available to shuffle. Use Locate missing images to check their folders.".into(),
+                        );
+                        ctx.request_repaint();
+                    } else {
+                        self.start_player(
+                            Player::shuffled(paths, self.workspace.settings),
+                            frame,
+                            ctx,
+                        );
+                    }
+                    return;
+                }
                 Ok(Ok(scan)) => {
                     self.workspace.apply_scan(&scan);
                     // Old thumbnails can include failed loads from a disconnected drive.
@@ -991,7 +1026,7 @@ impl Stillframe {
         let response = egui::Modal::new(egui::Id::new("sequence-dialog")).show(ctx, |ui| {
             ui.set_width(320.0);
             match &mut dialog {
-                Dialog::Scanning(_) => {
+                Dialog::Scanning { .. } => {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Checking image locations…");
@@ -1227,6 +1262,75 @@ fn runtime_label(total: f64) -> String {
 mod tests {
     use super::*;
 
+    fn click_button_at_minimum_size(
+        ctx: &egui::Context,
+        label: &str,
+        mut draw: impl FnMut(&egui::Context),
+    ) {
+        let mut render = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 640.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, &mut draw)
+        };
+        let _ = render(vec![]);
+        let output = render(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing button: {label}"));
+        for pressed in [true, false] {
+            let _ = render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+
+    #[test]
+    fn shuffle_plays_other_sequences_with_an_empty_active_gallery() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings_dir = folder.path().to_owned();
+        let path = settings_dir.join("photo.png");
+        image::RgbImage::new(1, 1).save(&path).unwrap();
+        let mut workspace = Workspace::load(settings_dir.clone()).unwrap();
+        workspace.import(&[path], None).unwrap();
+        workspace.save_as("Photos").unwrap();
+        workspace.create_sequence("Empty").unwrap();
+        let selected = workspace.active_sequence_id.clone();
+        let mut app = Stillframe::new(workspace, WindowState::default(), settings_dir, None);
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let frame = eframe::Frame::_new_kittest();
+        let label = "Shuffle all sequences";
+        click_button_at_minimum_size(&ctx, label, |ctx| app.organizer(ctx, &frame, true));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.dialog.is_some() {
+            assert!(Instant::now() < deadline, "Image scan did not finish");
+            let _ = ctx.run(Default::default(), |ctx| app.show_dialog(ctx, &frame));
+        }
+        assert!(app.player.as_ref().unwrap().title().ends_with(label));
+        assert!(app.gallery_images.is_empty());
+        assert_eq!(app.workspace.active_sequence_id, selected);
+    }
+
     #[test]
     fn choosing_a_folder_in_the_dialog_refreshes_the_gallery_and_shared_sequences() {
         let settings = tempfile::tempdir().unwrap();
@@ -1254,46 +1358,13 @@ mod tests {
         let ctx = egui::Context::default();
         configure_style(&ctx);
         let mut message = None;
-        let mut render = |events| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(900.0, 640.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                egui::Modal::new(egui::Id::new("locate-test")).show(ctx, |ui| {
-                    app.locate_dialog(ui, &mut folders, &mut message, || {
-                        Some(new.path().to_owned())
-                    });
+        click_button_at_minimum_size(&ctx, "Choose folder…", |ctx| {
+            egui::Modal::new(egui::Id::new("locate-test")).show(ctx, |ui| {
+                app.locate_dialog(ui, &mut folders, &mut message, || {
+                    Some(new.path().to_owned())
                 });
-            })
-        };
-        let _ = render(vec![]);
-        let output = render(vec![]);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Choose folder…" => {
-                    Some(text.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .expect("folder picker button");
-        for pressed in [true, false] {
-            let _ = render(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
+            });
+        });
         assert!(folders.is_empty());
         assert!(app.notice.is_none());
         assert_eq!(app.gallery_images.len(), 1);

@@ -938,6 +938,57 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_includes_each_available_file_once_across_sequences_and_the_gallery() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+        let a = original(folder.path(), "a.png");
+        let b = original(folder.path(), "b.png");
+        let shared = original(folder.path(), "shared.png");
+        let missing = original(folder.path(), "missing.png");
+        let removed = original(folder.path(), "removed.png");
+        workspace
+            .import(&[a.clone(), shared.clone(), missing.clone()], None)
+            .unwrap();
+        workspace.save_as("First").unwrap();
+        workspace.create_sequence("Second").unwrap();
+        workspace
+            .import(&[shared.clone(), b.clone(), removed.clone()], None)
+            .unwrap();
+        workspace.remove_image(&image_id(&removed)).unwrap();
+        fs::remove_file(missing).unwrap();
+
+        let before = workspace.sequences.clone();
+        let paths = workspace.scan_images().unwrap().into_available_paths();
+        assert_eq!(paths.len(), 3);
+        assert_eq!(
+            paths.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([a, b, shared])
+        );
+        assert_eq!(workspace.sequences, before);
+        assert_eq!(selected_names(&workspace), ["shared.png", "b.png"]);
+    }
+
+    #[test]
+    fn shuffle_checks_the_unnamed_gallery_for_files_that_have_gone_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::load(folder.path().to_owned()).unwrap();
+        let path = original(folder.path(), "photo.png");
+        workspace.import(std::slice::from_ref(&path), None).unwrap();
+        assert_eq!(
+            workspace.scan_images().unwrap().into_available_paths(),
+            [path.clone()]
+        );
+        fs::remove_file(path).unwrap();
+        assert!(
+            workspace
+                .scan_images()
+                .unwrap()
+                .into_available_paths()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn active_sequences_autosave_missing_references_and_intentional_removals() {
         let folder = tempfile::tempdir().unwrap();
         let settings = tempfile::tempdir().unwrap();

@@ -8,9 +8,53 @@ use crate::gallery::fit;
 use crate::media::{ImageCache, ImageState};
 use crate::state::Settings;
 
+// Shuffle indices so failed loads stay associated with the same file across passes.
+struct Shuffle {
+    order: Vec<usize>,
+    previous: Option<Vec<usize>>,
+    next: Vec<usize>,
+}
+
+impl Shuffle {
+    fn new(count: usize) -> Self {
+        let mut order: Vec<_> = (0..count).collect();
+        fastrand::shuffle(&mut order);
+        Self {
+            order,
+            previous: None,
+            next: Vec::new(),
+        }
+    }
+
+    // Preloading and advancing must agree on the first image of the next pass.
+    fn next_order(&mut self) -> &mut Vec<usize> {
+        if self.next.is_empty() {
+            self.next.clone_from(&self.order);
+            fastrand::shuffle(&mut self.next);
+            if self.next.len() > 1 && self.next.first() == self.order.last() {
+                let other = fastrand::usize(1..self.next.len());
+                self.next.swap(0, other);
+            }
+        }
+        &mut self.next
+    }
+
+    fn change_pass(&mut self, forward: bool) {
+        if forward {
+            let next = std::mem::take(self.next_order());
+            self.previous = Some(std::mem::replace(&mut self.order, next));
+        } else {
+            // Keep one pass of history for Previous, then Next, across a boundary.
+            let previous = self.previous.take().unwrap_or_else(|| self.order.clone());
+            self.next = std::mem::replace(&mut self.order, previous);
+        }
+    }
+}
+
 pub(crate) struct Player {
     paths: Vec<PathBuf>,
     index: usize,
+    shuffle: Option<Shuffle>,
     preview: bool,
     repeat: bool,
     duration: Duration,
@@ -32,6 +76,12 @@ impl Player {
         Self::new(paths, 0, false, settings)
     }
 
+    pub(crate) fn shuffled(paths: Vec<PathBuf>, settings: Settings) -> Self {
+        let mut player = Self::slideshow(paths, settings);
+        player.shuffle = Some(Shuffle::new(player.paths.len()));
+        player
+    }
+
     pub(crate) fn preview(paths: Vec<PathBuf>, index: usize) -> Self {
         Self::new(paths, index, true, Settings::default())
     }
@@ -41,6 +91,7 @@ impl Player {
         Self {
             paths,
             index,
+            shuffle: None,
             preview,
             repeat: settings.repeat,
             duration,
@@ -61,13 +112,33 @@ impl Player {
     pub(crate) fn title(&self) -> &'static str {
         if self.preview {
             "Stillframe — Image preview"
+        } else if self.shuffle.is_some() {
+            "Stillframe — Shuffle all sequences"
         } else {
             "Stillframe — Slideshow"
         }
     }
 
+    fn image_at(&self, position: usize) -> usize {
+        self.shuffle
+            .as_ref()
+            .map_or(position, |s| s.order[position])
+    }
+
+    fn next_image(&mut self) -> Option<usize> {
+        if self.preview {
+            None
+        } else if self.index + 1 < self.paths.len() {
+            Some(self.image_at(self.index + 1))
+        } else if self.repeat {
+            Some(self.shuffle.as_mut().map_or(0, |s| s.next_order()[0]))
+        } else {
+            None
+        }
+    }
+
     fn name(&self) -> String {
-        self.paths[self.index]
+        self.paths[self.image_at(self.index)]
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
@@ -91,6 +162,9 @@ impl Player {
         if (0..count).contains(&target) {
             self.show_index(target as usize, cache);
         } else if !self.preview && self.repeat {
+            if let Some(shuffle) = &mut self.shuffle {
+                shuffle.change_pass(direction > 0);
+            }
             self.show_index(target.rem_euclid(count) as usize, cache);
         } else if !self.preview && target >= count {
             self.playing = false;
@@ -113,6 +187,9 @@ impl Player {
         }
         if self.ended {
             self.playing = true;
+            if let Some(shuffle) = &mut self.shuffle {
+                shuffle.change_pass(true);
+            }
             self.show_index(0, cache);
         } else if self.playing {
             if let Some(deadline) = self.deadline.take() {
@@ -165,20 +242,16 @@ impl Player {
         }
 
         let mut message = None;
-        match cache.full(ctx, &self.paths[self.index]) {
+        let image = self.image_at(self.index);
+        match cache.full(ctx, &self.paths[image]) {
             ImageState::Ready(texture) => {
                 self.last_texture = Some(texture);
                 if self.loading {
                     self.loading = false;
-                    self.failed.remove(&self.index);
+                    self.failed.remove(&image);
                     self.schedule(now);
-                    let next = self.index + 1;
-                    if !self.preview {
-                        if let Some(path) = self.paths.get(next) {
-                            cache.preload_full(ctx, path);
-                        } else if self.repeat {
-                            cache.preload_full(ctx, &self.paths[0]);
-                        }
+                    if let Some(next) = self.next_image() {
+                        cache.preload_full(ctx, &self.paths[next]);
                     }
                 }
             }
@@ -191,7 +264,7 @@ impl Player {
                 if self.loading {
                     self.loading = false;
                     self.last_texture = None;
-                    self.failed.insert(self.index);
+                    self.failed.insert(image);
                     self.remaining = self.duration.min(Duration::from_millis(1500));
                     if self.failed.len() == self.paths.len() {
                         self.playing = false;
@@ -376,6 +449,66 @@ fn overlay(painter: &egui::Painter, at: egui::Pos2, anchor: Align2, text: &str, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shuffled_passes_cover_every_image_and_keep_navigation_and_preloading_in_sync() {
+        let mut cache = ImageCache::default();
+        let paths: Vec<_> = (0..8).map(|i| PathBuf::from(format!("{i}.png"))).collect();
+        let mut player = Player::shuffled(paths.clone(), Settings::default());
+        for _ in 0..4 {
+            let mut seen = HashSet::new();
+            for i in 0..paths.len() {
+                assert_eq!(player.index, i);
+                let current = player.name();
+                assert!(seen.insert(current.clone()));
+                let next = player.next_image().unwrap();
+                player.advance(1, &mut cache);
+                assert_eq!(player.name(), paths[next].to_string_lossy());
+                assert_ne!(player.name(), current);
+                player.advance(-1, &mut cache);
+                assert_eq!(player.name(), current);
+                player.advance(1, &mut cache);
+                assert_eq!(player.name(), paths[next].to_string_lossy());
+            }
+            assert_eq!(seen.len(), paths.len());
+        }
+    }
+
+    #[test]
+    fn shuffled_slideshow_uses_current_timing_and_stops_until_replay() {
+        let mut cache = ImageCache::default();
+        let mut player = Player::shuffled(
+            vec!["a.png".into(), "b.png".into(), "c.png".into()],
+            Settings {
+                duration_seconds: 2.5,
+                repeat: false,
+                ..Settings::default()
+            },
+        );
+        assert_eq!(player.duration, Duration::from_millis(2500));
+        player.advance(-1, &mut cache);
+        assert_eq!(player.index, 0);
+        player.advance(1, &mut cache);
+        player.advance(1, &mut cache);
+        assert_eq!(player.next_image(), None);
+        let last = player.name();
+        player.advance(1, &mut cache);
+        assert!(player.ended);
+        player.toggle(Instant::now(), &mut cache);
+        assert!(player.playing);
+        assert_eq!(player.index, 0);
+        assert_ne!(player.name(), last);
+    }
+
+    #[test]
+    fn one_shuffled_image_can_repeat() {
+        let mut cache = ImageCache::default();
+        let mut player = Player::shuffled(vec!["only.png".into()], Settings::default());
+        assert_eq!(player.next_image(), Some(0));
+        player.advance(1, &mut cache);
+        assert_eq!(player.name(), "only.png");
+        assert!(player.playing);
+    }
 
     #[test]
     fn preview_stops_at_both_ends() {

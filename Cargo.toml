@@ -1,6 +1,6 @@
 [package]
 name = "stillframe"
-version = "1.6.10"
+version = "1.6.11"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -10,6 +10,7 @@ description = "A Windows image organizer and fullscreen slideshow player"
 avif-decode = { version = "3.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+fastrand = "2"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 natord = "1"
 rfd = { version = "0.17", default-features = false }

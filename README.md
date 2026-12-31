@@ -2,7 +2,7 @@
 
 Stillframe is a native Windows app written in Rust for organizing images and playing fullscreen slideshows.
 
-If you have the prebuilt release, open `dist/Stillframe-Rust-1.6.10-x64-portable.exe`. The portable build is unsigned and runs directly on Windows x64.
+If you have the prebuilt release, open `dist/Stillframe-Rust-1.6.11-x64-portable.exe`. The portable build is unsigned and runs directly on Windows x64.
 
 ## Build from source
 
@@ -21,6 +21,8 @@ You can run `stillframe.exe` from any folder. To launch a development build, run
 ## Use the organizer
 
 Drag image files from Explorer or use **Add images**. While dragging over the gallery, the insertion marker shows where the files or reordered card will go. Set **Time per image** and **Repeat slideshow** in the top bar, then click **Launch slideshow** to play the images in the gallery. Double-click a card to preview the sequence manually. Use the arrow keys to navigate, **Space** to pause or resume a timed slideshow, and **Esc** to return to the organizer.
+
+Click **Shuffle all sequences** to play images from the current gallery and every saved sequence in random order. Each pass skips missing files and shows each file once, even if it belongs to several sequences. The player uses the current **Time per image** setting and reshuffles for each pass when **Repeat slideshow** is on. Your gallery and saved sequences stay in their original order.
 
 Click **Remove** on an image card to remove it from the active sequence. The original file stays in its folder.
 

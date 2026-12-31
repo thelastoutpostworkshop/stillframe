@@ -7,7 +7,14 @@ pub struct MissingFolder {
 
 pub struct ImageScan {
     pub folders: Vec<MissingFolder>,
-    availability: HashMap<String, bool>,
+    // Keep missing IDs so a scan can also refresh the active gallery.
+    paths: HashMap<String, Option<PathBuf>>,
+}
+
+impl ImageScan {
+    pub fn into_available_paths(self) -> Vec<PathBuf> {
+        self.paths.into_values().flatten().collect()
+    }
 }
 
 pub struct RelinkReport {
@@ -29,15 +36,14 @@ impl Workspace {
     pub fn scan_images(&self) -> Result<ImageScan, String> {
         let catalog = self.read_catalog()?;
         let mut folders = HashMap::new();
-        let mut availability = HashMap::new();
+        let mut paths = HashMap::new();
         for path in self.referenced_paths(&catalog) {
-            let std::collections::hash_map::Entry::Vacant(entry) =
-                availability.entry(image_id(path))
+            let std::collections::hash_map::Entry::Vacant(entry) = paths.entry(image_id(path))
             else {
                 continue;
             };
             let present = path.is_file();
-            entry.insert(present);
+            entry.insert(present.then(|| path.clone()));
             if !present && let Some(parent) = path.parent() {
                 let folder = folders
                     .entry(image_id(parent))
@@ -50,16 +56,13 @@ impl Workspace {
         }
         let mut folders: Vec<_> = folders.into_values().collect();
         folders.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(ImageScan {
-            folders,
-            availability,
-        })
+        Ok(ImageScan { folders, paths })
     }
 
     pub fn apply_scan(&mut self, scan: &ImageScan) {
         for image in &mut self.images {
-            if let Some(&present) = scan.availability.get(&image.id) {
-                image.available = present;
+            if let Some(path) = scan.paths.get(&image.id) {
+                image.available = path.is_some();
             }
         }
     }
