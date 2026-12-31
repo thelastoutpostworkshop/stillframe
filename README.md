@@ -2,7 +2,7 @@
 
 Stillframe is a native Windows app written in Rust for organizing images and playing fullscreen slideshows.
 
-If you have the prebuilt release, open `dist/Stillframe-Rust-1.6.11-x64-portable.exe`. The portable build is unsigned and runs directly on Windows x64.
+If you have the prebuilt release, open `dist/Stillframe-Rust-1.6.12-x64-portable.exe`. The portable build is unsigned and runs directly on Windows x64.
 
 ## Build from source
 

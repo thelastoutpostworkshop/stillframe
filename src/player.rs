@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, vec2};
 
 use crate::gallery::fit;
 use crate::media::{ImageCache, ImageState};
@@ -281,7 +281,7 @@ impl Player {
                 } else if self.failed.len() == self.paths.len() {
                     "None of these images could be opened.\nPress Escape to return.".into()
                 } else {
-                    format!("Could not open {}.\n{error}", self.name())
+                    "Could not open this image.".into()
                 });
             }
         }
@@ -385,7 +385,7 @@ impl Player {
                     .corner_radius(8)
                     .inner_margin(10)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        let buttons = ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
                                     self.repeat || self.index > 0,
@@ -410,15 +410,12 @@ impl Player {
                                 self.advance(1, cache);
                                 ctx.request_repaint();
                             }
-                            ui.label(
-                                RichText::new(format!("{} / {}", self.index + 1, self.paths.len()))
-                                    .strong(),
-                            );
-                            ui.add(egui::Label::new(self.name()).truncate());
                             exit = ui.button("Exit").clicked();
                         });
                         ui.add(
-                            egui::ProgressBar::new(progress.clamp(0.0, 1.0)).desired_height(3.0),
+                            egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                                .desired_width(buttons.response.rect.width())
+                                .desired_height(3.0),
                         );
                     });
             });
@@ -449,6 +446,62 @@ fn overlay(painter: &egui::Painter, at: egui::Pos2, anchor: Align2, text: &str, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slideshow_controls_and_load_errors_show_no_numbers() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("photo123.png");
+        image::RgbImage::new(1, 1).save(&photo).unwrap();
+        let paths = vec![photo, folder.path().join("missing456.png")];
+        for mut player in [
+            Player::slideshow(paths.clone(), Settings::default()),
+            Player::shuffled(paths, Settings::default()),
+        ] {
+            let ctx = egui::Context::default();
+            let mut cache = ImageCache::default();
+            let render = |player: &mut Player, cache: &mut ImageCache, y| {
+                let input = egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(egui::pos2(100.0, y))],
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    player.show(ctx, cache);
+                })
+            };
+            // Move into the controls and let egui measure the toolbar before checking it.
+            let _ = render(&mut player, &mut cache, 200.0);
+            let _ = render(&mut player, &mut cache, 20.0);
+            for index in 0..player.paths.len() {
+                player.show_index(index, &mut cache);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let output = loop {
+                    let output = render(&mut player, &mut cache, 20.0);
+                    if !player.loading {
+                        break output;
+                    }
+                    assert!(Instant::now() < deadline, "Image load timed out");
+                    std::thread::yield_now();
+                };
+                let labels: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(labels.contains(&"Next"), "{labels:?}");
+                assert_eq!(
+                    labels.contains(&"Could not open this image."),
+                    player.image_at(index) == 1
+                );
+                assert!(
+                    !labels.iter().any(|s| s.contains(char::is_numeric)),
+                    "{labels:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn shuffled_passes_cover_every_image_and_keep_navigation_and_preloading_in_sync() {
